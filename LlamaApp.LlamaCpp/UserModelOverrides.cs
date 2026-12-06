@@ -1,4 +1,5 @@
 using System.Text;
+using LlamaApp.Common;
 
 namespace LlamaApp.Llama;
 
@@ -259,6 +260,67 @@ public sealed class UserModelOverrides
     /// file is already broken, and appending UTF-8 bytes would only mix the
     /// encodings and hide the real problem. A UTF-8 BOM is fine.</para>
     /// </summary>
+    /// <summary>
+    /// Merges legacy <c>settings.json</c> per-model argv text into the user
+    /// file. Existing sections are updated in place; keys from the legacy text
+    /// replace matching keys. Skips ids that fail
+    /// <see cref="ModelPresetArguments.TryParse"/> or are unsafe section names.
+    /// </summary>
+    public int ImportLegacyServeArguments(IReadOnlyDictionary<string, string> legacy)
+    {
+        if (legacy.Count == 0) return 0;
+
+        var parsed = new List<(string ModelId, List<(string Key, string Value)> Lines)>();
+        foreach (var (modelId, text) in legacy)
+        {
+            if (string.IsNullOrWhiteSpace(text)) continue;
+            if (!ModelPresetArguments.TryParseForLegacyMigration(text, out var lines, out _) || lines.Count == 0) continue;
+            if (!LlamaManager.IsSafeSectionId(modelId)) continue;
+            parsed.Add((modelId, lines.ToList()));
+        }
+
+        if (parsed.Count == 0) return 0;
+
+        lock (_gate)
+        {
+            var bytes = File.Exists(FilePath) ? ReadAllBytesOrEmpty() : [];
+            if (bytes.Length > 0) RejectNonUtf8(bytes);
+            var sections = bytes.Length > 0
+                ? Parse(DecodeUtf8(bytes)).Select(s => s.Clone()).ToList()
+                : new List<Section>();
+
+            var indexByName = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (var i = 0; i < sections.Count; i++)
+                indexByName[sections[i].Name] = i;
+
+            foreach (var (modelId, lines) in parsed)
+            {
+                if (!indexByName.TryGetValue(modelId, out var index))
+                {
+                    index = sections.Count;
+                    sections.Add(new Section(modelId));
+                    indexByName[modelId] = index;
+                }
+
+                foreach (var (key, value) in lines)
+                    sections[index].Set(key, value);
+            }
+
+            var dir = Path.GetDirectoryName(FilePath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+            var serialized = Serialize(sections);
+            File.WriteAllText(FilePath, serialized, Encoding.UTF8);
+            _rawText = serialized;
+            _sections = Parse(serialized);
+            SuspendedOption = null;
+            _generation++;
+            InvalidatePublishedOverrides();
+        }
+
+        return parsed.Count;
+    }
+
     public string EnsureSection(string modelId)
     {
         if (!LlamaManager.IsSafeSectionId(modelId))
