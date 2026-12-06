@@ -1,6 +1,7 @@
 using System.Text.Json;
 using LlamaApp.Common;
 using LlamaApp.Llama;
+using LlamaApp.TestSupport;
 using Xunit;
 
 namespace LlamaApp.Tests;
@@ -101,10 +102,7 @@ internal sealed class IsolatedSettingsScope : IDisposable
             ".llama");
         _realSnapshot = RealUserDataSnapshot.Capture(_realAppDataDir, _realLlamaDir);
 
-        AppDataDir = Path.Combine(
-            Path.GetTempPath(),
-            "llama-settings-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(AppDataDir);
+        AppDataDir = TestAppDataEnvironment.CreateScopedDirectory("settings-scopes");
         AppData.SetRootOverrideForTests(AppDataDir);
         Settings.ResetCurrentForTests();
 
@@ -126,9 +124,12 @@ internal sealed class IsolatedSettingsScope : IDisposable
 
     public void AssertRootIsIsolated()
     {
-        Assert.Equal(AppDataDir, AppData.Root);
-        Assert.Equal(Path.Combine(AppDataDir, "settings.json"), Path.Combine(AppData.Root, "settings.json"));
-        Assert.StartsWith(TestAppDataEnvironment.AssemblyRoot!, AppDataDir, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(TestPathIsolation.Normalize(AppDataDir), TestPathIsolation.Normalize(AppData.Root));
+        Assert.Equal(
+            TestPathIsolation.Normalize(Path.Combine(AppDataDir, "settings.json")),
+            TestPathIsolation.Normalize(Path.Combine(AppData.Root, "settings.json")));
+        Assert.True(TestPathIsolation.IsPathUnderDirectory(TestAppDataEnvironment.AssemblyRoot!, AppDataDir));
+        TestPathIsolation.AssertNotUnderProductionUserFolders(AppDataDir, _realAppDataDir, _realLlamaDir);
     }
 
     public void AssertRealUserPathsUnchanged() =>
@@ -138,7 +139,7 @@ internal sealed class IsolatedSettingsScope : IDisposable
     {
         Log.Info("settings storage isolation probe");
         var scopedLog = TodayLogPath(Log.LogDirectory);
-        Assert.StartsWith(AppDataDir, Log.LogDirectory, StringComparison.OrdinalIgnoreCase);
+        Assert.True(TestPathIsolation.IsPathUnderDirectory(AppDataDir, Log.LogDirectory));
         Assert.True(File.Exists(scopedLog));
         Assert.True(new FileInfo(scopedLog).Length > _scopedLogLengthBefore);
     }
@@ -227,6 +228,7 @@ public sealed class SettingsStorageIsolationTests
         var ini = File.ReadAllText(scope.MigrationOverridesPath);
         Assert.Contains("jinja", ini, StringComparison.Ordinal);
         scope.AssertRootIsIsolated();
+        scope.AssertLoggingUsedScopedDirectory();
         scope.AssertRealUserPathsUnchanged();
     }
 
