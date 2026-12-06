@@ -479,8 +479,8 @@
                                 <RowDefinition Height="Auto" /> <!-- Idle unload + max loaded models -->
                                 <RowDefinition Height="Auto" /> <!-- Key/Value cache -->
                                 <RowDefinition Height="Auto" /> <!-- Custom serve arguments -->
+                                <RowDefinition Height="Auto" /> <!-- Model overrides -->
                                 <RowDefinition Height="Auto" /> <!-- Installation folder -->
-                                <RowDefinition Height="Auto" /> <!-- llama.cpp runtime -->
                             </Grid.RowDefinitions>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
@@ -670,7 +670,7 @@
                                 </Grid>
                             </Border>
 
-                            <!-- Max models loaded in parallel (0 = unlimited) -->
+                            <!-- Max models loaded in parallel (0 = bounded by memory with a 1024 MiB margin) -->
                             <Border Grid.Row="2"
                                     Grid.Column="1"
                                     Padding="16,14"
@@ -708,7 +708,7 @@
                                                    VerticalAlignment="Center" />
                                     </Grid>
                                     <TextBlock Grid.Row="1"
-                                               Text="Maximum number of models the router keeps loaded at the same time. 0 means unlimited. Llama restarts a running server to apply the change."
+                                               Text="Maximum number of models the router keeps loaded at the same time. 0 (the default) keeps as many models loaded as fit in memory, always leaving a 1024 MiB margin — it does not mean unlimited memory use. Any positive number is an explicit cap. Llama restarts a running server to apply the change."
                                                FontSize="12"
                                                Opacity="0.6"
                                                TextWrapping="WrapWholeWords" />
@@ -719,7 +719,7 @@
                                                SmallChange="1"
                                                LargeChange="4"
                                                SpinButtonPlacementMode="Hidden"
-                                               ToolTipService.ToolTip="Maximum number of models loaded at once (0 = unlimited)" />
+                                               ToolTipService.ToolTip="Maximum number of models loaded at once (0 = bounded by memory with a 1024 MiB margin)" />
                                 </Grid>
                             </Border>
 
@@ -854,9 +854,77 @@
                                 </StackPanel>
                             </Border>
 
+                            <!-- Per-model overrides: a user-owned file the app
+                                 only ever reads (models.user.ini under
+                                 %USERPROFILE%\.llama). Open and Apply are
+                                 immediate actions — nothing here goes through
+                                 settings.json / the Save button. -->
+                            <Border Grid.Row="5"
+                                    Grid.ColumnSpan="2"
+                                    Padding="16,14"
+                                    CornerRadius="8"
+                                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                    BorderThickness="1">
+                                <StackPanel Spacing="10">
+                                    <Grid ColumnSpacing="12">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Border Grid.Column="0"
+                                                Width="36" Height="36"
+                                                CornerRadius="{ThemeResource ControlCornerRadius}"
+                                                Background="{StaticResource BrandAccentBrush}"
+                                                VerticalAlignment="Center">
+                                            <FontIcon Glyph="&#xE8A5;"
+                                                      FontSize="16"
+                                                      Foreground="White"
+                                                      HorizontalAlignment="Center"
+                                                      VerticalAlignment="Center" />
+                                        </Border>
+                                        <TextBlock Grid.Column="1"
+                                                   Text="Model Overrides"
+                                                   FontSize="14"
+                                                   FontWeight="SemiBold"
+                                                   VerticalAlignment="Center" />
+                                    </Grid>
+                                    <TextBlock Text="Pin settings — context size, sampler values — per model in models.user.ini, on top of the ones the app picks. The file is yours: you edit it, Llama only ever reads it, so your edits survive. The seeded comments show the syntax."
+                                               FontSize="12"
+                                               Opacity="0.6"
+                                               TextWrapping="WrapWholeWords" />
+                                    <!-- Read-only: the location isn't configurable,
+                                         but the box stays selectable/copyable. -->
+                                    <TextBox x:Name="OverridePathBox"
+                                             IsReadOnly="True"
+                                             TextWrapping="NoWrap"
+                                             ToolTipService.ToolTip="Per-model override file (read-only)" />
+                                    <StackPanel Orientation="Horizontal"
+                                                Spacing="8">
+                                        <Button x:Name="OpenOverrideFileButton"
+                                                Content="Open Override File"
+                                                Click="OpenOverrideFile_Click"
+                                                ToolTipService.ToolTip="Open models.user.ini in your default editor" />
+                                        <Button x:Name="ApplyOverridesButton"
+                                                Content="Apply Overrides"
+                                                Click="ApplyOverrides_Click"
+                                                ToolTipService.ToolTip="Re-read models.user.ini and push it to the llama server" />
+                                        <ProgressRing x:Name="ApplyOverridesRing"
+                                                      Width="18" Height="18"
+                                                      IsActive="False"
+                                                      Visibility="Collapsed"
+                                                      VerticalAlignment="Center" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="OverrideStatusText"
+                                               FontSize="12"
+                                               Opacity="0.6"
+                                               TextWrapping="Wrap" />
+                                </StackPanel>
+                            </Border>
+
                             <!-- Installation folder (read-only — informational,
                                  not a setting) -->
-                            <Border Grid.Row="5"
+                            <Border Grid.Row="6"
                                     Grid.ColumnSpan="2"
                                     Padding="16,14"
                                     CornerRadius="8"
@@ -907,62 +975,6 @@
                                                 Click="EmptyInstallFolder_Click"
                                                 ToolTipService.ToolTip="Remove only Llama's install files — the folder is shared with other apps; their files stay untouched. The binary is downloaded again on next launch" />
                                     </StackPanel>
-                                </StackPanel>
-                            </Border>
-
-                            <!-- llama.cpp runtime updater: the weekly auto-update
-                                 (RuntimeUpdateScheduler) made visible — installed
-                                 version, last check, and a manual trigger. -->
-                            <Border Grid.Row="6"
-                                    Grid.ColumnSpan="2"
-                                    Padding="16,14"
-                                    CornerRadius="8"
-                                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                                    BorderThickness="1">
-                                <StackPanel Spacing="10">
-                                    <Grid ColumnSpacing="12">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="*" />
-                                        </Grid.ColumnDefinitions>
-                                        <Border Grid.Column="0"
-                                                Width="36" Height="36"
-                                                CornerRadius="{ThemeResource ControlCornerRadius}"
-                                                Background="{StaticResource BrandAccentBrush}"
-                                                VerticalAlignment="Center">
-                                            <FontIcon Glyph="&#xE895;"
-                                                      FontSize="16"
-                                                      Foreground="White"
-                                                      HorizontalAlignment="Center"
-                                                      VerticalAlignment="Center" />
-                                        </Border>
-                                        <TextBlock Grid.Column="1"
-                                                   Text="llama.cpp Runtime"
-                                                   FontSize="14"
-                                                   FontWeight="SemiBold"
-                                                   VerticalAlignment="Center" />
-                                    </Grid>
-                                    <TextBlock x:Name="RuntimeUpdateDescriptionText"
-                                               FontSize="12"
-                                               Opacity="0.6"
-                                               TextWrapping="WrapWholeWords" />
-                                    <StackPanel Orientation="Horizontal"
-                                                Spacing="8">
-                                        <Button x:Name="CheckRuntimeUpdateButton"
-                                                Content="Check for Updates"
-                                                Click="CheckRuntimeUpdate_Click"
-                                                ToolTipService.ToolTip="Check GitHub for a newer llama.cpp release now" />
-                                        <ProgressRing x:Name="CheckRuntimeUpdateRing"
-                                                      Width="18" Height="18"
-                                                      IsActive="False"
-                                                      Visibility="Collapsed"
-                                                      VerticalAlignment="Center" />
-                                    </StackPanel>
-                                    <TextBlock x:Name="CheckRuntimeUpdateResultText"
-                                               FontSize="12"
-                                               Opacity="0.6"
-                                               TextWrapping="WrapWholeWords" />
                                 </StackPanel>
                             </Border>
                         </Grid>
