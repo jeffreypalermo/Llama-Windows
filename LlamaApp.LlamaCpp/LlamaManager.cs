@@ -518,6 +518,10 @@ public sealed class LlamaManager
 
     public bool AutoRestartPending => _autoRestartPending;
 
+    internal Func<TimeSpan, CancellationToken, Task>? AutoRestartTestDelayAsync { get; set; }
+
+    internal Func<CancellationToken, Task<bool>>? AutoRestartTestStartServerAsync { get; set; }
+
     /// <summary>
     /// Per-model context-length preferences (keyed by server model id,
     /// <c>repo:quant</c>), rendered into a llama.cpp <c>--models-preset</c> INI
@@ -3138,7 +3142,7 @@ public sealed class LlamaManager
     {
         try
         {
-            await Task.Delay(delay, token);
+            await AutoRestartDelayAsync(delay, token);
             if (token.IsCancellationRequested) return;
             if (_deliberateStop || !_autoRestartEnabled)
             {
@@ -3164,8 +3168,7 @@ public sealed class LlamaManager
                     return;
                 }
 
-                var started = await StartServerCoreAsync(
-                    allowPresetRecovery: true, ownsEnsureGate: true, cancelPendingAutoRestart: false, CancellationToken.None);
+                var started = await AutoRestartStartServerAsync(CancellationToken.None);
                 if (started || ServerStatus is ServerState.Running or ServerState.Starting)
                 {
                     _autoRestartPending = false;
@@ -3185,6 +3188,17 @@ public sealed class LlamaManager
             Log.Warn(ex, "auto-restart failed");
         }
     }
+
+    private Task AutoRestartDelayAsync(TimeSpan delay, CancellationToken token)
+        => AutoRestartTestDelayAsync?.Invoke(delay, token) ?? Task.Delay(delay, token);
+
+    private Task<bool> AutoRestartStartServerAsync(CancellationToken cancel)
+        => AutoRestartTestStartServerAsync?.Invoke(cancel)
+           ?? StartServerCoreAsync(
+               allowPresetRecovery: true,
+               ownsEnsureGate: true,
+               cancelPendingAutoRestart: false,
+               cancel);
 
     /// <summary>
     /// What a failing poll — a failed <c>GET /models</c> fetch confirmed by a

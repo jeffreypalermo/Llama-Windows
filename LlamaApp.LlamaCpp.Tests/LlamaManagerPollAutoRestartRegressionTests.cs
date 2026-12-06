@@ -5,10 +5,6 @@ using Xunit;
 
 namespace LlamaApp.LlamaCpp.Tests;
 
-/// <summary>
-/// End-to-end poll failure → auto-restart scheduling. Uses the real
-/// <see cref="LlamaManager.ApplyPolledStatus"/> order (retire after ownership).
-/// </summary>
 public sealed class LlamaManagerPollAutoRestartRegressionTests : IDisposable
 {
     private readonly string _dir;
@@ -27,29 +23,37 @@ public sealed class LlamaManagerPollAutoRestartRegressionTests : IDisposable
     }
 
     [Fact]
-    public void ApplyPolledStatus_WhenRunningToFailed_MatchingPidFile_SchedulesRestart()
+    public async Task ApplyPolledStatus_WhenRunningToFailed_MatchingPidFile_SchedulesRestart()
     {
         const int managedPid = 9_999_991;
         var mgr = NewManager();
         mgr.AutoRestartOnUnexpectedExit = true;
+        var harness = new PollAutoRestartTestHarness();
+        harness.Wire(mgr);
         File.WriteAllText(Path.Combine(_dir, ".llama.pid"), managedPid.ToString());
         SetServerStatus(mgr, LlamaManager.ServerState.Running);
         SetManagedPid(mgr, managedPid);
 
         InvokeApplyPolledStatus(mgr, LlamaManager.ServerState.Failed);
 
+        await harness.WaitUntilDelayWorkerEnteredAsync(TimeSpan.FromSeconds(10));
         Assert.True(mgr.AutoRestartPending);
         Assert.False(File.Exists(Path.Combine(_dir, ".llama.pid")));
+        harness.ReleaseDelay();
+        await Task.Delay(200);
+        Assert.True(harness.StartCalls >= 1);
     }
 
     [Fact]
-    public void ApplyPolledStatus_WhenRunningToFailed_WithExitedSpawnHandle_SchedulesRestart()
+    public async Task ApplyPolledStatus_WhenRunningToFailed_WithExitedSpawnHandle_SchedulesRestart()
     {
         using var exited = TestProcessHelpers.StartExitedChild();
         Assert.True(exited.HasExited);
 
         var mgr = NewManager();
         mgr.AutoRestartOnUnexpectedExit = true;
+        var harness = new PollAutoRestartTestHarness();
+        harness.Wire(mgr);
         File.WriteAllText(Path.Combine(_dir, ".llama.pid"), exited.Id.ToString());
         SetServerStatus(mgr, LlamaManager.ServerState.Running);
         SetManagedPid(mgr, exited.Id);
@@ -57,8 +61,12 @@ public sealed class LlamaManagerPollAutoRestartRegressionTests : IDisposable
 
         InvokeApplyPolledStatus(mgr, LlamaManager.ServerState.Failed);
 
+        await harness.WaitUntilDelayWorkerEnteredAsync(TimeSpan.FromSeconds(10));
         Assert.True(mgr.AutoRestartPending);
         Assert.False(File.Exists(Path.Combine(_dir, ".llama.pid")));
+        harness.ReleaseDelay();
+        await Task.Delay(200);
+        Assert.True(harness.StartCalls >= 1);
     }
 
     private static readonly Type Manager = typeof(LlamaManager);
