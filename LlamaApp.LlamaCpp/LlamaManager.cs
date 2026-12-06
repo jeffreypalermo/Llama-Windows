@@ -449,8 +449,11 @@ public sealed class LlamaManager
 
     /// <summary>
     /// Maximum number of models loaded in parallel in router mode, passed as
-    /// <c>--models-max</c> at launch; 1 (the default) avoids accumulating
-    /// models in limited GPU memory, while 0 means unlimited. Set by
+    /// <c>--models-max</c> at launch; 0 (the default) leaves the count
+    /// unlimited — the router's own memory margin (see
+    /// <see cref="ModelsMemoryMarginMb"/>) is the budget that decides when a
+    /// load must wait. A positive value caps the number of simultaneously
+    /// resident models; negative inputs clamp to 0. Set by
     /// the caller (App.OnLaunched reads it from
     /// <c>Settings.Current.MaxLoadedModels</c>) — kept here rather than reading
     /// <c>Settings</c> directly to avoid a circular project dependency. Only
@@ -458,7 +461,16 @@ public sealed class LlamaManager
     /// keeps whatever arguments it was started with, and a changed value takes
     /// effect on the next server start.
     /// </summary>
-    public int MaxLoadedModels { get; set; } = 1;
+    public int MaxLoadedModels { get; set; }
+
+    /// <summary>
+    /// Memory (MiB) the router reserves for the OS and decoder children before
+    /// starting a model load, passed as <c>--models-memory-margin</c> at every
+    /// launch. Fixed — not a user setting: the value is a safety margin, and a
+    /// too-small one reproduces the memory-starvation launches this flag
+    /// exists to prevent.
+    /// </summary>
+    internal const int ModelsMemoryMarginMb = 1024;
 
     /// <summary>
     /// KV cache quantization type for the key tensor, passed as
@@ -493,6 +505,25 @@ public sealed class LlamaManager
     /// value takes effect on the next server start.
     /// </summary>
     public string? CustomServeArguments { get; set; }
+
+    /// <summary>
+    /// When true, the app restarts a managed llama server after an unexpected
+    /// exit (crash, external kill, or API poll declaring it failed). User
+    /// Stop, settings restarts, and app exit are never restarted. Set from
+    /// <c>Settings.AutoRestartServer</c>.
+    /// </summary>
+    public bool AutoRestartOnUnexpectedExit
+    {
+        get => _autoRestartEnabled;
+        set
+        {
+            _autoRestartEnabled = value;
+            if (!value) CancelScheduledAutoRestart();
+        }
+    }
+
+    /// <summary>True while a delayed automatic restart is armed.</summary>
+    public bool AutoRestartPending => _autoRestartPending;
 
     /// <summary>
     /// Per-model context-length preferences (keyed by server model id,
@@ -539,6 +570,69 @@ public sealed class LlamaManager
     public IReadOnlyList<string>? ModelFolders { get; set; }
 
     private Process? _serverProcess;
+
+    // The CURRENTLY running server's identity: its stderr tail (created with
+    // the spawn, cleared when it is stopped or an external one is adopted —
+    // always keyed to a real spawn, never stale across an adoption; the
+    // preset-rejection latch is per-process — a "fresh tail per spawned
+    // process" — so a restart's diagnostics can never be satisfied by the
+    // previous attempt's output), the uses-presets flag (whether the server
+    // was actually launched by this app WITH --models-preset — i.e. it reads
+    // the generated model-context-presets.ini and can really apply the user's
+    // models.user.ini overrides; false for an adopted server without the
+    // preset-capability evidence), the managed PID that owns the identity
+    // (the spawn's pid, or the pid adopted from the PID file — 0 when the
+    // identity has no managed PID), and the identity REVISION (epoch). Guarded
+    // by _tailGate; mutated ONLY through the identity transitions below (spawn
+    // install, stop/teardown, adoption, confirmed process loss), which is what
+    // keeps publication and invalidation mutually exclusive.
+    private readonly object _tailGate = new();
+    private ServerOutputTail? _serverTail;
+    private bool _serverUsesModelPresets;
+    private int _serverManagedPid;
+
+    // The UserModelOverrides.Generation staged into the --models-preset file
+    // by the last successful write — the exact override revision the server is
+    // being asked to accept. Launch and reload recovery condition their
+    // suspension on it (see UserModelOverrides.Suspend(string, long)): a
+    // rejection about this revision may suspend it, but a user edit after the
+    // rejection advances Generation and the corrected file must never be
+    // suspended for a revision it no longer carries. Cross-thread: reads and
+    // writes use Interlocked.Read/Interlocked.Exchange (a `volatile long` is
+    // illegal in C# and plain access is not atomic on 32-bit).
+    private long _writtenOverridesGeneration = -1;
+
+    // The server-identity REVISION ("epoch"): advanced under _tailGate on
+    // every TRUE identity change — a new spawn, a stop, an adoption — and
+    // never on a transient connectivity failure. Every publication attempt
+    // captures the revision together with the uses-presets flag BEFORE its
+    // HTTP request and re-validates both atomically with the publish (see
+    // PublishOverrides(long, long)): a response that comes back after the
+    // server identity moved can only carry acceptance from a retired
+    // configuration and must never republish its pins. Cross-thread: read and
+    // written only under _tailGate, via the ServerIdentity transitions.
+    private long _serverIdentityRevision;
+
+    // Reloads retain their identity until rejection recovery has finished.
+    // Supervisor loss is deferred for that epoch, never for its replacement.
+    // Both fields are protected by _tailGate and reset on identity changes.
+    private int _pendingPresetRecoveries;
+    private long? _deferredRetirementRevision;
+    private readonly UserModelOverrides _overrides;
+
+    // Automatic restart after an unexpected exit (see ServerRestartPolicy).
+    private volatile bool _autoRestartEnabled;
+    private volatile bool _autoRestartPending;
+    private volatile bool _deliberateStop;
+    private readonly object _autoRestartLock = new();
+    private readonly List<DateTime> _unexpectedExits = new();
+    private CancellationTokenSource? _autoRestartCts;
+
+    private const string AutoRestartingMessage =
+        "The llama server stopped responding. Restarting it automatically.";
+
+    private const string AutoRestartPausedMessage =
+        "The llama server stopped repeatedly, so it was not restarted automatically.";
 
     // Single-flight guard for EnsureLlamaOrDownloadAsync / StartServerAsync. Called
     // fire-and-forget from App.OnLaunched and re-entrant via StateChanged
@@ -600,6 +694,101 @@ public sealed class LlamaManager
         }
     }
 
+    /// <summary>
+    /// Projection of <see cref="UserModelOverrides.SuspendedOption"/> for
+    /// status/footer rendering: the preset option the server refused while the
+    /// user's <c>models.user.ini</c> overrides are suspended, or
+    /// <see langword="null"/> when overrides are live (or none are configured).
+    /// The warning PERSISTS while suspended even though the overrides
+    /// themselves are omitted from the generated preset file. Changes flow
+    /// through <see cref="StateChanged"/>: a suspension is announced by the
+    /// recovery, and a successful startup / accepted reload publishes the
+    /// override state (see <see cref="PublishOverrides"/>), forwarding the
+    /// unsuspend that a user edit of the file triggers.
+    /// </summary>
+    public string? UserOverridesWarning => _overrides.SuspendedOption;
+
+    /// <summary>
+    /// Whether the currently running server was actually launched by this app
+    /// with <c>--models-preset</c> — so it reads the generated
+    /// <c>model-context-presets.ini</c> and its <c>models.user.ini</c>
+    /// overrides genuinely apply. False for an adopted external server (a
+    /// manual launch never receives the app's preset file), where a reload is
+    /// a plain rescan: the UI must not claim an override application, and the
+    /// server is never restarted over its preset file.
+    /// </summary>
+    public bool ServerUsesModelPresets
+    {
+        get { lock (_tailGate) return _serverUsesModelPresets; }
+    }
+
+    /// <summary>
+    /// Publishes the staged user-override state to the UI after the server has
+    /// actually accepted it — an app-managed startup that reached Running with
+    /// <c>--models-preset</c>, or an accepted (re)load on such a server.
+    /// Publish is what makes <see cref="UserModelOverrides.OverriddenCtxSize"/>
+    /// answer from the ACCEPTED configuration (see
+    /// <see cref="UserModelOverrides.PublishOverrides(long)"/>); an adopted
+    /// external server never publishes, because its reload applies none of the
+    /// overrides. <paramref name="acceptedGeneration"/> is
+    /// the generation the accepting transaction wrote (see
+    /// <see cref="WriteContextPresetsIniCoreAsync"/>): the guarded publish
+    /// refuses any other revision, so content a later write staged can never
+    /// be claimed as accepted. <paramref name="identityRevision"/> is the
+    /// server-identity revision captured together with the current
+    /// preset-capability BEFORE the accepting request went out: the publish
+    /// re-validates both atomically under <see cref="_tailGate"/> with the
+    /// publication itself, so a response that straddles a stop/adoption or
+    /// any other true identity change can never republish pins a retired
+    /// server accepted (publication and invalidation are mutually
+    /// exclusive). Raises <see cref="StateChanged"/> so open UI refreshes the
+    /// override presentation; handler exceptions are swallowed
+    /// (see <see cref="RaiseOverridesStateChanged"/>) and must not be mistaken
+    /// for a failed startup/reload.
+    /// </summary>
+    internal void PublishOverrides(long acceptedGeneration, long identityRevision)
+    {
+        lock (_tailGate)
+        {
+            // Still the same server identity AND still the same
+            // preset-capable configuration the acceptance was captured for —
+            // otherwise the acceptance belongs to a retired server and the
+            // invalidation that retired it already settled the pins.
+            if (!PublicationAllowed(
+                    identityRevision, _serverIdentityRevision, _serverUsesModelPresets))
+                return;
+            _overrides.PublishOverrides(acceptedGeneration);
+        }
+        RaiseOverridesStateChanged();
+    }
+
+    /// <summary>
+    /// The identity validation of the guarded publish: an acceptance may only
+    /// be claimed while the server identity its publication attempt captured
+    /// (see <see cref="PublishOverrides(long, long)"/>) is still the current
+    /// one AND that identity still consumes the app's preset file. Any true
+    /// identity change — a spawn install, a stop, an adoption, a confirmed
+    /// process loss — advances the revision, so a response that comes back
+    /// after the identity moved can only carry acceptance from a retired
+    /// server and must never republish its pins. Pure so the stale-publication
+    /// rule is testable without a server.
+    /// </summary>
+    internal static bool PublicationAllowed(
+        long capturedRevision, long currentRevision, bool serverUsesModelPresets)
+        => capturedRevision == currentRevision && serverUsesModelPresets;
+
+    /// <summary>
+    /// Raises <see cref="StateChanged"/> for an override-state change. A
+    /// throwing handler must not be mistaken for a failed startup/reload (or
+    /// take down the supervisor), so handler exceptions are logged and
+    /// swallowed — same rule as <see cref="ModelsChanged"/>.
+    /// </summary>
+    private void RaiseOverridesStateChanged()
+    {
+        try { StateChanged?.Invoke(this, EventArgs.Empty); }
+        catch (Exception ex) { Log.Warn(ex, "StateChanged handler threw"); }
+    }
+
     /// <summary>Path to the resolved <c>llama.exe</c>, or <c>null</c> if none.</summary>
     public string? BinaryPath
     {
@@ -649,6 +838,8 @@ public sealed class LlamaManager
         {
             if (field == value) return;
             field = value;
+            if (value == ServerState.Running)
+                _deliberateStop = false;
             StateChanged?.Invoke(this, EventArgs.Empty);
         }
     } = ServerState.Stopped;
@@ -671,7 +862,19 @@ public sealed class LlamaManager
     public event EventHandler<IReadOnlyList<ServerModel>>? ModelsChanged;
 
     private LlamaManager(int serverPort, string listenAddress, string? apiKey)
+        : this(serverPort, listenAddress, apiKey, UserModelOverrides.Shared, AppData.Root, startSupervisor: true)
     {
+    }
+
+    // Instance-scoped persistence and an optional supervisor let lifecycle
+    // tests exercise the real transitions without processes or HTTP traffic.
+    internal LlamaManager(
+        int serverPort, string listenAddress, string? apiKey,
+        UserModelOverrides overrides, string identityDirectory, bool startSupervisor)
+    {
+        _overrides = overrides;
+        PidFilePath = Path.Combine(identityDirectory, ".llama.pid");
+        PresetCapabilityPath = Path.Combine(identityDirectory, ".llama.presets");
         ServerPort = serverPort;
         ListenAddress = listenAddress;
         // The app's REST client follows the bind address, except that
@@ -687,7 +890,7 @@ public sealed class LlamaManager
         // ServerStatus from the answers — no process-handle assumptions.
         // Fire-and-forget: the loop is inert while Stopped and every tick is
         // guarded, so it can't fault the process.
-        _ = Task.Run(SupervisorLoopAsync);
+        if (startSupervisor) _ = Task.Run(SupervisorLoopAsync);
     }
 
     /// <summary>
@@ -858,7 +1061,7 @@ public sealed class LlamaManager
 
             Log.Info("restarting the llama server to apply changed settings");
             StopServer();
-            return await StartServerAsync(cancel);
+            return await StartServerCoreAsync(allowPresetRecovery: true, ownsEnsureGate: true, cancelPendingAutoRestart: true, cancel);
         }
         finally { _ensureGate.Release(); }
     }
@@ -907,6 +1110,13 @@ public sealed class LlamaManager
             {
                 Log.Info("adopted an already-running llama server");
                 ServerStatus = ServerState.Running;
+                // Adopted — no spawn of ours owns a tail. The preset
+                // capability is carried in only with positive evidence: live
+                // managed PID ownership PLUS the sidecar written when a launch
+                // actually received --models-preset (a managed PID alone is
+                // unknown legacy capability — conservative). Without it the
+                // tail AND the published pins are dropped.
+                AdoptRunningServerFromEvidence();
                 // Best-effort: resolve the binary so Version is populated for display,
                 // but don't block the client on it.
                 _ = ResolveAndReadVersionAsync(cancel);
@@ -914,27 +1124,39 @@ public sealed class LlamaManager
             }
 
             // 2/3. Resolve the binary; install if missing; then launch the server.
-            var resolved = Resolve();
+            var resolved = await ResolveAsync(cancel);
             Log.Info($"resolved llama binary: kind={resolved.Kind} path={resolved.Path ?? "<none>"}");
             switch (resolved.Kind)
             {
                 case ResolutionKind.Managed:
-                    BinaryPath = resolved.Path;
-                    CurrentOrigin = Origin.Managed;
-                    Version = await ReadVersionAsync(resolved.Path!, cancel);
-                    State = InstallState.Idle;
-                    return await StartServerAsync(cancel);
-
                 case ResolutionKind.External:
                     BinaryPath = resolved.Path;
-                    CurrentOrigin = Origin.External;
-                    Version = await ReadVersionAsync(resolved.Path!, cancel);
+                    CurrentOrigin = resolved.Kind == ResolutionKind.Managed ? Origin.Managed : Origin.External;
+                    Version = resolved.Version;
+                    // The pinned runtime floor is enforced on every
+                    // binary the app launches, managed or not: below the pin —
+                    // or with an unrecognizable version — the server would die
+                    // on the app's launch flags (and leave no diagnosable
+                    // failure behind), so repair through the installer first.
+                    // ResolveAsync already fell back to a supported candidate
+                    // where one existed, so this is the nothing-supported case.
+                    // The pin is a floor, not a match: a binary newer than the
+                    // pin launches as-is and is never downgraded.
+                    if (!LlamaVersion.IsPinnedOrNewer(Version))
+                    {
+                        Log.Warn($"{(resolved.Kind == ResolutionKind.Managed ? "managed" : "external")} llama binary " +
+                                 $"at '{resolved.Path}' is below the pinned runtime {LlamaVersion.LLAMA_VERSION} " +
+                                 $"(version '{Version ?? "<unreadable>"}'); installing the pinned build instead");
+                        if (await InstallAsync(cancel))
+                            return await StartServerCoreAsync(allowPresetRecovery: true, ownsEnsureGate: true, cancelPendingAutoRestart: true, cancel);
+                        return false;
+                    }
                     State = InstallState.Idle;
-                    return await StartServerAsync(cancel);
+                    return await StartServerCoreAsync(allowPresetRecovery: true, ownsEnsureGate: true, cancelPendingAutoRestart: true, cancel);
 
                 default: // Missing — download then launch.
                     if (await InstallAsync(cancel))
-                        return await StartServerAsync(cancel);
+                        return await StartServerCoreAsync(allowPresetRecovery: true, ownsEnsureGate: true, cancelPendingAutoRestart: true, cancel);
                     return false;
             }
         }
@@ -1005,21 +1227,18 @@ public sealed class LlamaManager
     /// Best-effort binary resolution and version read — populates
     /// <see cref="BinaryPath"/>, <see cref="CurrentOrigin"/> and
     /// <see cref="Version"/> without launching the server. Used for an
-    /// adopted (external) server's display fields and by the runtime-update
-    /// scheduler, which must know the origin/version before its startup
-    /// install window (it runs before <see cref="EnsureLlamaOrDownloadAsync"/>).
-    /// Never throws.
+    /// adopted (external) server's display fields. Never throws.
     /// </summary>
     public async Task ResolveAndReadVersionAsync(CancellationToken cancel = default)
     {
         try
         {
-            var resolved = Resolve();
+            var resolved = await ResolveAsync(cancel);
             if (resolved.Path is { } p && File.Exists(p))
             {
                 BinaryPath = p;
                 CurrentOrigin = resolved.Kind == ResolutionKind.Managed ? Origin.Managed : Origin.External;
-                Version = await ReadVersionAsync(p, cancel);
+                Version = resolved.Version;
             }
         }
         catch (Exception ex) { Log.Warn(ex, "best-effort version resolve failed"); }
@@ -1028,28 +1247,57 @@ public sealed class LlamaManager
     /// <summary>
     /// (Re)installs the app-managed binary by downloading and executing
     /// <see cref="InstallScriptUrl"/>. Also, the retry entry point.
+    /// Cancellation (or an install budget expiring, which surfaces the same
+    /// way) abandons the attempt as if it never ran: the pre-install
+    /// <see cref="State"/> is restored — leaving <see cref="InstallState.Installing"/>
+    /// behind would strand the UI's update indicator — and the
+    /// <see cref="OperationCanceledException"/> still reaches the caller.
     /// </summary>
     public async Task<bool> InstallAsync(CancellationToken cancel = default)
     {
+        var priorState = State;
         State = InstallState.Installing;
         try
         {
             await DownloadAndRunInstallerAsync(cancel);
             // Exit code 0 = success (DownloadAndRunInstallerAsync throws
-            // otherwise): llama is now on PATH. Resolve its absolute path
-            // dynamically ("which") instead of assuming a fixed location —
-            // FindOnPath also reads the registry user/machine PATH, which is
-            // what sees a PATH entry the installer just added (a child process
-            // can't update our own environment block).
-            BinaryPath = FindOnPath("llama.exe")
-                ?? throw new IOException("Install script succeeded but 'llama' was not found on PATH.");
+            // otherwise): the pinned build should now be installed. Pick the
+            // active binary through the same rule as a normal resolve
+            // (PreferManagedBinary): a supported external PATH hit still wins
+            // — the install must not displace the user's own engine — while an
+            // older or unreadable external hit earlier on PATH is never
+            // reselected over the build that was just installed (that shadow
+            // is exactly the fallback this rule exists for). FindOnPath reads
+            // the registry user/machine PATH, which is what sees a PATH entry
+            // the installer just added (a child process can't update our own
+            // environment block).
+            if (await SelectBinaryAsync(FindOnPath("llama.exe"), ExistingManagedBinary(), cancel) is not { } chosen)
+                throw new IOException("Install script succeeded but 'llama' was not found on PATH.");
+            // Success is only reportable when the binary the app would launch
+            // satisfies the pinned runtime: a script that silently delivered an
+            // older build — or a result whose version cannot be read — must not
+            // be counted as installed (the next ensure would immediately
+            // reinstall). A newer external engine remains valid: the pin is a
+            // floor, not a match.
+            if (!LlamaVersion.IsPinnedOrNewer(chosen.Version))
+                throw new IOException(
+                    $"Install script succeeded but the resolved 'llama' at '{chosen.Path}' is not " +
+                    $"{LlamaVersion.LLAMA_VERSION} or newer (version '{chosen.Version ?? "<unreadable>"}').");
+            BinaryPath = chosen.Path;
             CurrentOrigin = IsManagedPath(BinaryPath) ? Origin.Managed : Origin.External;
-            Version = await ReadVersionAsync(BinaryPath, cancel);
+            Version = chosen.Version;
             State = InstallState.Idle;
             return true;
         }
         catch (OperationCanceledException)
         {
+            // A cancelled attempt never happened: restore exactly the state it
+            // interrupted (a cancelled retry keeps its earlier Failed record)
+            // — the setter raises StateChanged for the transition out of
+            // Installing. A throwing handler must not replace the cancellation
+            // the caller is owed (same rule as RaiseOverridesStateChanged).
+            try { State = priorState; }
+            catch (Exception ex) { Log.Warn(ex, "StateChanged handler threw"); }
             throw;
         }
         catch (Exception ex)
@@ -1068,9 +1316,10 @@ public sealed class LlamaManager
     /// so the launch flag matrix (which flags are always passed, which are
     /// conditional on their value, and in what order) is unit-testable without
     /// spawning a process. The fixed prefix is <c>serve --host &lt;addr&gt;
-    /// --port &lt;port&gt; --jinja</c>; <c>0</c>/negative
-    /// <paramref name="maxLoadedModels"/> means unlimited and omits
-    /// <c>--models-max</c>; supported non-empty
+    /// <c>--port &lt;port&gt; --jinja</c>; <c>--models-max</c> is always
+    /// emitted with <paramref name="maxLoadedModels"/> clamped to a
+    /// non-negative value (<c>0</c> = unlimited count) followed by the fixed
+    /// <c>--models-memory-margin</c> budget; supported non-empty
     /// <paramref name="cacheTypeK"/>/<paramref name="cacheTypeV"/> values add
     /// <c>--cache-type-k</c>/<c>--cache-type-v</c>; a non-null
     /// <paramref name="contextPresetPath"/> adds <c>--models-preset</c>; a
@@ -1134,14 +1383,17 @@ public sealed class LlamaManager
             args.Add(idleUnloadSeconds.ToString());
         }
 
-        // Max loaded models. Router mode loads each model in its own child
-        // process; 0 (the default) leaves the server's unlimited behavior,
-        // otherwise the router refuses to exceed N simultaneous loads.
-        if (maxLoadedModels > 0)
-        {
-            args.Add("--models-max");
-            args.Add(maxLoadedModels.ToString());
-        }
+        // Max loaded models and the memory budget the router frees before
+        // starting a load. Router mode loads each model in its own child
+        // process; --models-max is always explicit (negative clamps to 0 =
+        // unlimited count) and --models-memory-margin reserves free memory
+        // for the OS/decoder children so a model load never starves them.
+        // Always passed together as a pair: the margin is the budget that
+        // decides when a load waits, whatever the count cap is.
+        args.Add("--models-max");
+        args.Add(Math.Max(0, maxLoadedModels).ToString());
+        args.Add("--models-memory-margin");
+        args.Add(ModelsMemoryMarginMb.ToString());
 
         // KV cache quantization. K and V are configured independently so a
         // user can, for example, keep keys in q8_0 while values stay f16 when
@@ -1240,8 +1492,25 @@ public sealed class LlamaManager
     /// <see cref="EnsureLlamaOrDownloadAsync"/> once a binary is available. No-op (returns
     /// true) if the server is already running.
     /// </summary>
-    public async Task<bool> StartServerAsync(CancellationToken cancel = default)
+    public Task<bool> StartServerAsync(CancellationToken cancel = default)
+        => StartServerCoreAsync(
+            allowPresetRecovery: true, ownsEnsureGate: false, cancelPendingAutoRestart: true, cancel);
+
+    /// <summary>
+    /// <see cref="StartServerAsync"/>'s implementation, with the preset
+    /// rejection recovery made explicit.
+    /// <paramref name="allowPresetRecovery"/> is the recovery OWNER — only the
+    /// ordinary attempt sets it, so the one-shot retry never cascades into a
+    /// second retry. <paramref name="ownsEnsureGate"/> marks callers that
+    /// already hold <see cref="_ensureGate"/> (the ensure/restart pipelines):
+    /// the recovery must then not acquire the gate again — the retry runs
+    /// under the caller's existing hold, never a recursive acquisition.
+    /// </summary>
+    private async Task<bool> StartServerCoreAsync(
+        bool allowPresetRecovery, bool ownsEnsureGate, bool cancelPendingAutoRestart, CancellationToken cancel)
     {
+        if (cancelPendingAutoRestart)
+            CancelScheduledAutoRestart();
         if (ServerStatus == ServerState.Running) return true;
         if (BinaryPath is null || !File.Exists(BinaryPath))
         {
@@ -1260,6 +1529,11 @@ public sealed class LlamaManager
             Log.Info("adopted an already-running llama server (pre-start re-probe)");
             FailureMessage = null;
             ServerStatus = ServerState.Running;
+            // Adopted — no spawn of ours owns a tail. The preset capability is
+            // carried in only with positive evidence (managed PID + sidecar),
+            // exactly like the ensure path; without it the tail AND the
+            // published pins are dropped.
+            AdoptRunningServerFromEvidence();
             _ = ResolveAndReadVersionAsync(cancel);
             return true;
         }
@@ -1278,6 +1552,15 @@ public sealed class LlamaManager
                 Log.Info($"adopted the managed llama server (pid {managedPid})");
                 FailureMessage = null;
                 ServerStatus = ServerState.Running;
+                // MANAGED adoption: the tail goes; the preset capability and
+                // the published pins stay only when the sidecar positively
+                // proves this server was handed --models-preset (a managed PID
+                // alone is unknown legacy capability — conservative). With the
+                // evidence the accepted overrides are still in effect and the
+                // next accepted (re)load republishes them. The identity tracks
+                // the very PID this path validated (one read feeds both
+                // ownership and capability).
+                AdoptRunningServerFromEvidence(managedPid: managedPid);
                 _ = ResolveAndReadVersionAsync(cancel);
                 // An adopted server already holds the key in memory (it was
                 // started with LLAMA_API_KEY); sweep any plaintext file a
@@ -1338,6 +1621,7 @@ public sealed class LlamaManager
         FailureMessage = null;
         ServerStatus = ServerState.Starting;
 
+        long? ownedIdentityRevision = null;
         try
         {
             var psi = new ProcessStartInfo
@@ -1352,10 +1636,16 @@ public sealed class LlamaManager
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
             };
+            // A tray app keeps its old environment after an installer updates PATH.
+            // Give the server and its decoder children the same search path as discovery.
+            psi.Environment["PATH"] = EffectivePath();
             // Per-model context lengths are merged into each model's child args
             // via --models-preset (see BuildServeArguments). Written fresh every
-            // launch from the current preferences.
-            var contextPresetPath = await WriteContextPresetsIniAsync();
+            // launch from the current preferences. The override generation
+            // these bytes carry is captured for the launch's recovery: only
+            // that exact revision may be suspended if the server rejects it,
+            // and only that revision may be published once it is accepted.
+            var (contextPresetPath, writtenGeneration) = await WriteContextPresetsIniAsync();
             // The app-generated API key (non-loopback binds) reaches the server
             // via the LLAMA_API_KEY environment variable (set on the launch
             // below) — never argv (WMI-readable) and never a file on disk. The
@@ -1413,7 +1703,7 @@ public sealed class LlamaManager
             Log.Info($"starting llama server: {BinaryPath} serve --host {ListenAddress} --port {ServerPort} --jinja" +
                 (ApiKey is not null ? " (LLAMA_API_KEY set)" : "") +
                 (IdleUnloadSeconds > 0 ? $" --sleep-idle-seconds {IdleUnloadSeconds}" : "") +
-                (MaxLoadedModels > 0 ? $" --models-max {MaxLoadedModels}" : "") +
+                $" --models-max {Math.Max(0, MaxLoadedModels)} --models-memory-margin {ModelsMemoryMarginMb}" +
                 (!string.IsNullOrWhiteSpace(CacheTypeK) ? $" --cache-type-k {CacheTypeK}" : "") +
                 (!string.IsNullOrWhiteSpace(CacheTypeV) ? $" --cache-type-v {CacheTypeV}" : "") +
                 customArgsText);
@@ -1436,16 +1726,27 @@ public sealed class LlamaManager
                 ServerStatus = ServerState.Failed;
                 return false;
             }
-            _serverProcess = proc;
-            // Track ownership across app restarts: if the app crashes, the next
-            // instance recognizes this server as managed via the PID file.
-            WritePidFile(proc.Id);
 
             // The server's stdout/stderr are redirected; drain them or a chatty
             // server blocks once the pipe buffer fills. Draining also captures
             // server errors (e.g. a bad launch flag) into the app log — and, via
-            // the stderr tail, into the user-facing failure reason below.
+            // the stderr tail, into the user-facing failure reason below. A
+            // fresh tail per spawned process carries the revisioned
+            // preset-rejection latch; the current-tail reference lets the
+            // reload path find this spawn's output.
             var stderrTail = new ServerOutputTail();
+            // The uses-presets flag travels with the spawn: set here, BEFORE
+            // the child can be observed Running, and cleared with the tail on
+            // stop. The spawn was handed --models-preset iff the write landed —
+            // it reads the generated preset file and genuinely applies the
+            // user's overrides. The identity revision this spawn installs is
+            // the token this launch's publication attempt validates later — a
+            // stop/adoption while the startup is in flight moves the revision
+            // and the publish below refuses to claim a retired server's
+            // acceptance.
+            var spawnIdentityRevision = SetServerTailIdentity(
+                proc, stderrTail, contextPresetPath, proc.Id);
+            ownedIdentityRevision = spawnIdentityRevision;
             var (stdoutTask, stderrTask) = DrainServerOutput(proc, stderrTail);
 
             // Wait for the port to respond — the server takes a moment to bind.
@@ -1457,6 +1758,18 @@ public sealed class LlamaManager
                 Log.Info("llama server is reachable");
                 FailureMessage = null;
                 ServerStatus = ServerState.Running;
+                // The child took the preset file it was launched with — when
+                // the running server uses --models-preset, the user's overrides
+                // are part of the accepted configuration now and the cached
+                // override state (pinned ctx-size) becomes effective. Without
+                // the flag there is nothing to publish: the server applies no
+                // overrides. The guarded publish commits only the generation
+                // this launch wrote AND only while the spawn's identity is
+                // still current: a file the user edited mid-startup is never
+                // claimed as accepted, and a stop/adoption racing the startup
+                // never resurrects a retired server's pins.
+                if (contextPresetPath is not null)
+                    PublishOverrides(writtenGeneration, spawnIdentityRevision);
                 return true;
             }
 
@@ -1474,11 +1787,58 @@ public sealed class LlamaManager
             // stderr arrived before giving up.
             try { await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(TimeSpan.FromMilliseconds(500)); }
             catch { /* snapshot whatever arrived */ }
+            var output = stderrTail.Snapshot();
             var timedOut = !proc.HasExited && !stderrTail.HasBindFailure;
+
+            // Recovery ownership: only the ordinary attempt (never its own
+            // retry) may recover, and only on an exact preset rejection while
+            // user overrides are active — the app's own keys are always
+            // known-good and generic custom-CLI errors never match. The
+            // recovery suspends the overrides, kills/reaps this child, and the
+            // one retry relaunches with recovery disabled — no third spawn,
+            // and no Failed status or toast for the retry window: the state
+            // stays Starting until the outcome is known. Caller cancellation
+            // and generic failures fall through to the ordinary failure below —
+            // cancellation is checked BEFORE the recovery can suspend/retry, so
+            // a cancelled attempt never mutates override state.
+            // _ensureGate is never acquired recursively: a caller that already
+            // holds it runs the retry under its hold; a caller that doesn't
+            // acquires it here around teardown + retry.
+            //
+            // The rejected option comes from the tail's LATCH, never from
+            // reparsing the bounded startup snapshot: the diagnostic's line may
+            // already be evicted from the 20-line buffer, and the latch is what
+            // outlives it. The latch is per-process, and this tail belongs to
+            // the spawn that just failed — any rejection on it is this
+            // launch's.
+            var rejected = stderrTail.LatestRejection?.Option;
+            if (ServerLaunch.ShouldRecoverFromLaunchRejection(
+                    allowPresetRecovery, _overrides.HasActiveOverrides,
+                    rejected, cancel.IsCancellationRequested))
+            {
+                if (ownsEnsureGate)
+                {
+                    if (RecoverFromPresetRejection(rejected!, stderrTail, writtenGeneration))
+                        return await StartServerCoreAsync(
+                            allowPresetRecovery: false, ownsEnsureGate: true, cancelPendingAutoRestart: true, cancel);
+                }
+                else
+                {
+                    await _ensureGate.WaitAsync(cancel);
+                    try
+                    {
+                        if (RecoverFromPresetRejection(rejected!, stderrTail, writtenGeneration))
+                            return await StartServerCoreAsync(
+                                allowPresetRecovery: false, ownsEnsureGate: true, cancelPendingAutoRestart: true, cancel);
+                    }
+                    finally { _ensureGate.Release(); }
+                }
+            }
+
             FailureMessage = FormatStartFailureMessage(
-                stderrTail.Snapshot(), ServerPort, ListenAddress, timedOut);
+                output, ServerPort, ListenAddress, timedOut);
             Log.Error(FailureMessage);
-            StopServer();
+            StopServer(spawnIdentityRevision);
             ServerStatus = ServerState.Failed;
             return false;
         }
@@ -1487,7 +1847,7 @@ public sealed class LlamaManager
             // WaitForPortAsync observes caller cancellation. Cancellation is
             // also a failed launch: never rethrow while leaving our child and
             // its listening socket behind for the next attempt to collide with.
-            if (_serverProcess is not null) StopServer();
+            if (ownedIdentityRevision.HasValue) StopServer(ownedIdentityRevision.Value);
             throw;
         }
         catch (Exception ex)
@@ -1495,7 +1855,7 @@ public sealed class LlamaManager
             // The same ownership rule applies to drain/setup/probe failures
             // after Process.Start: clean up only a process spawned by this
             // attempt, never an unrelated process using the configured port.
-            if (_serverProcess is not null) StopServer();
+            if (ownedIdentityRevision.HasValue) StopServer(ownedIdentityRevision.Value);
             Log.Error(ex, "llama server start threw");
             FailureMessage = ex.Message;
             ServerStatus = ServerState.Failed;
@@ -1559,26 +1919,41 @@ public sealed class LlamaManager
     /// </summary>
     public void StopServer()
     {
-        ServerStatus = ServerState.Stopped;
+        _deliberateStop = true;
+        CancelScheduledAutoRestart();
+        StopServer(expectedRevision: null);
+    }
 
-        var proc = _serverProcess;
-        _serverProcess = null;
+    private void StopServer(long? expectedRevision)
+    {
+        Process? proc;
+        int managedPid;
+        bool droppedPins;
+        lock (_tailGate)
+        {
+            if (expectedRevision.HasValue && expectedRevision.Value != _serverIdentityRevision)
+                return;
+            proc = _serverProcess;
+            managedPid = _serverManagedPid;
+            if (proc is null && managedPid == 0)
+                managedPid = ReadLiveManagedPid(PidFilePath) ?? 0;
+            if (managedPid != 0 && ReadPidFile(PidFilePath) == managedPid)
+                DeletePidFile();
+            droppedPins = RetireServerIdentityCore();
+        }
+        ServerStatus = ServerState.Stopped;
+        if (droppedPins) RaiseOverridesStateChanged();
 
         if (proc is not null)
         {
-            // Spawned this session. Clear the PID file only if it still tracks
-            // THIS process — a racing instance may have rewritten it for a
-            // newer server.
-            if (ReadPidFile(PidFilePath) == proc.Id) DeletePidFile();
             ServerLaunch.TerminateProcessTree(proc, TimeSpan.FromSeconds(2));
             return;
         }
 
-        // Adopted managed server (started by a previous/crashed instance): no
-        // handle of ours, but a valid PID file proves ownership — kill by PID.
-        if (ReadLiveManagedPid(PidFilePath) is { } managedPid)
+        // Kill only the managed PID captured before retirement. A replacement
+        // may already have rewritten the PID file by the time we get here.
+        if (managedPid != 0)
         {
-            DeletePidFile();
             try
             {
                 Log.Info($"killing managed llama server by PID file (pid {managedPid})");
@@ -1587,6 +1962,173 @@ public sealed class LlamaManager
             }
             catch (Exception ex) { Log.Warn(ex, $"best-effort managed server kill failed (pid {managedPid})"); }
         }
+    }
+
+    /// <summary>Retires the current server identity: drops its output tail and
+    /// uses-presets flag (a retired server applies nothing, so no preset claim
+    /// survives it) and advances the identity revision (a true identity
+    /// change, so an acceptance still in flight can never publish against the
+    /// retired server). Used for a deliberate stop AND a confirmed process
+    /// loss (see <see cref="PollFailureRetiresIdentity"/>) — the identity is over
+    /// either way. A preset-consuming server's published pins die with it (raw
+    /// config and suspension survive — a successful restart republishes), so
+    /// the UI never presents pins no running server is known to hold. The
+    /// capability sidecar goes too. A poll may retire only the epoch whose
+    /// liveness it checked; pending reload recovery defers that retirement
+    /// until its last observer finishes.</summary>
+    internal bool RetireServerIdentity(long expectedRevision)
+    {
+        bool droppedPins;
+        lock (_tailGate)
+        {
+            if (expectedRevision != _serverIdentityRevision) return false;
+            if (_pendingPresetRecoveries != 0)
+            {
+                _deferredRetirementRevision = expectedRevision;
+                return false;
+            }
+            droppedPins = RetireServerIdentityCore();
+        }
+        if (droppedPins) RaiseOverridesStateChanged();
+        return true;
+    }
+
+    // Caller holds _tailGate. Identity, published cache and persisted proof
+    // change together; no notification may escape from this critical section.
+    private bool RetireServerIdentityCore()
+    {
+        var droppedPins = _serverUsesModelPresets;
+        if (_serverManagedPid != 0 && ReadPidFile(PidFilePath) == _serverManagedPid)
+            DeletePidFile();
+        _serverProcess = null;
+        _serverTail = null;
+        _serverUsesModelPresets = false;
+        _serverManagedPid = 0;
+        _serverIdentityRevision++;
+        _pendingPresetRecoveries = 0;
+        _deferredRetirementRevision = null;
+        DeletePresetCapabilityFile(PresetCapabilityPath);
+        if (droppedPins) _overrides.InvalidatePublishedOverrides();
+        return droppedPins;
+    }
+
+    internal (ServerOutputTail? Tail, bool UsesPresets, long Revision, long Baseline) BeginPresetReload()
+    {
+        lock (_tailGate)
+        {
+            _pendingPresetRecoveries++;
+            return (_serverTail, _serverUsesModelPresets, _serverIdentityRevision, _serverTail?.Revision ?? 0);
+        }
+    }
+
+    internal void EndPresetReload(long identityRevision)
+    {
+        var droppedPins = false;
+        lock (_tailGate)
+        {
+            // A recovery or explicit stop already consumed the old identity.
+            // Its finally must never decrement or retire the replacement.
+            if (identityRevision != _serverIdentityRevision) return;
+            if (--_pendingPresetRecoveries == 0 && _deferredRetirementRevision == identityRevision)
+                droppedPins = RetireServerIdentityCore();
+        }
+        if (droppedPins) RaiseOverridesStateChanged();
+    }
+
+    /// <summary>
+    /// Installs a spawn's tail identity as soon as it is created (before the
+    /// child can be observed Running), so the reload path can find this
+    /// spawn's output while startup is still in flight. The spawn was handed
+    /// <c>--models-preset</c> iff the write landed — it reads the generated
+    /// preset file and genuinely applies the user's overrides. A spawn is a
+    /// new server identity, so the revision advances here as well — along
+    /// with the managed PID that now owns the identity (the liveness the loss
+    /// rule checks — see <see cref="IdentityProcessAlive"/>). Returns
+    /// the identity revision this spawn installed — the token every
+    /// publication attempt that follows from this launch captures and
+    /// re-validates (see <see cref="PublishOverrides(long, long)"/>).
+    /// </summary>
+    internal long SetServerTailIdentity(
+        Process process, ServerOutputTail tail, string? presetPath, int managedPid)
+    {
+        long revision;
+        bool droppedPins;
+        lock (_tailGate)
+        {
+            droppedPins = _serverUsesModelPresets;
+            if (droppedPins) _overrides.InvalidatePublishedOverrides();
+            _serverProcess = process;
+            _serverTail = tail;
+            _serverUsesModelPresets = presetPath is not null;
+            _serverManagedPid = managedPid;
+            revision = ++_serverIdentityRevision;
+            _pendingPresetRecoveries = 0;
+            _deferredRetirementRevision = null;
+            // A replacement's proof cannot be erased by an older retirement.
+            RecordPresetCapability(PresetCapabilityPath, presetPath);
+            WritePidFile(managedPid);
+        }
+        if (droppedPins) RaiseOverridesStateChanged();
+        return revision;
+    }
+
+    /// <summary>
+    /// Adopts an already-running server as the client: drops the previous
+    /// spawn's tail and rejection latch (an adopted server runs no spawn of
+    /// ours — recovery must never reason about a process that is gone), and
+    /// carries the <c>--models-preset</c> capability in only when it is
+    /// positively proven (see <see cref="TryAdoptPresetCapability"/>): live
+    /// managed ownership PLUS the capability sidecar written at launch. A
+    /// managed PID alone is unknown legacy capability and is treated
+    /// conservatively — <see cref="ServerUsesModelPresets"/> stays false and
+    /// the published pins are dropped, exactly like an external adoption (see
+    /// <see cref="AdoptionUsesModelPresets"/>). A capability-less adoption
+    /// cleans up any stale sidecar. Every adoption is a true identity change
+    /// and advances the revision — and records the managed PID that now owns
+    /// the identity (0 when none does); pins die with the capability (raw
+    /// config and suspension survive — see
+    /// <see cref="UserModelOverrides.InvalidatePublishedOverrides"/>). Pure policy:
+    /// <see cref="AdoptionInvalidatesPublishedOverrides"/>.
+    /// </summary>
+    private bool AdoptRunningServer(int managedPid, bool hasPresetCapability)
+    {
+        // Caller holds _tailGate and has already ruled out pending recovery.
+        var usesPresets = AdoptionUsesModelPresets(managedPid != 0, hasPresetCapability);
+        _serverProcess = null;
+        _serverTail = null;
+        _serverUsesModelPresets = usesPresets;
+        _serverManagedPid = managedPid;
+        _serverIdentityRevision++;
+        _pendingPresetRecoveries = 0;
+        _deferredRetirementRevision = null;
+        if (!usesPresets) DeletePresetCapabilityFile(PresetCapabilityPath);
+        var droppedPins = AdoptionInvalidatesPublishedOverrides(usesPresets);
+        if (droppedPins) _overrides.InvalidatePublishedOverrides();
+        return droppedPins;
+    }
+
+    /// <summary>
+    /// Adopts the running server from the CURRENT adoption evidence: one
+    /// live-managed-PID read (ownership — see <see cref="ReadLiveManagedPid"/>)
+    /// feeds both the identity's managed PID and the capability verdict (see
+    /// <see cref="TryAdoptPresetCapability"/>), so a PID that goes stale
+    /// between two reads can never be paired with capability proof that
+    /// outlived it. Conservative when the ownership is unproven.
+    /// </summary>
+    internal bool AdoptRunningServerFromEvidence(long? expectedRevision = null, int? managedPid = null)
+    {
+        bool droppedPins;
+        lock (_tailGate)
+        {
+            if ((expectedRevision.HasValue && expectedRevision.Value != _serverIdentityRevision) ||
+                _pendingPresetRecoveries != 0)
+                return false;
+            var pid = managedPid ?? ReadLiveManagedPid(PidFilePath) ?? 0;
+            droppedPins = AdoptRunningServer(
+                pid, TryAdoptPresetCapability(pid != 0, PresetCapabilityPath));
+        }
+        if (droppedPins) RaiseOverridesStateChanged();
+        return true;
     }
 
     // ---- Managed-server PID file ----
@@ -1599,8 +2141,107 @@ public sealed class LlamaManager
     /// as ours (managed) — and therefore safe to stop. Deleted when the managed
     /// server is stopped or found dead.
     /// </summary>
-    private static string PidFilePath =>
-        Path.Combine(AppData.Root, ".llama.pid");
+    private string PidFilePath { get; }
+
+    /// <summary>
+    /// Path of the crash-surviving <c>--models-preset</c> CAPABILITY sidecar:
+    /// <c>%LOCALAPPDATA%\Llama\.llama.presets</c>. Unlike the PID file — which
+    /// proves only that an app instance started the server — this file is
+    /// written ONLY when a launch actually handed the process a non-null
+    /// <c>--models-preset</c> path, and it stores that path. That is the
+    /// positive evidence that the managed server reads the app's generated
+    /// preset INI (a failed preset write launches WITHOUT the flag while the
+    /// PID is still recorded, so the PID alone cannot prove the capability).
+    /// It is deleted whenever the capability is definitively gone: a stop, a
+    /// failed launch, or an adoption that does not carry it. A managed PID
+    /// without this sidecar is UNKNOWN legacy capability and is treated
+    /// conservatively (no preset claim); a live managed PID WITH the sidecar
+    /// is a preset-consuming server whose accepted overrides survive.
+    /// </summary>
+    private string PresetCapabilityPath { get; }
+
+    /// <summary>Records positive <c>--models-preset</c> capability evidence for
+    /// a launch: writes the sidecar at <paramref name="capabilityPath"/>
+    /// recording <paramref name="presetPath"/>. ONLY a launch that actually
+    /// handed the process a preset path may persist proof — a null
+    /// <paramref name="presetPath"/> (the preset write failed and the server
+    /// runs without the flag) records nothing and clears any evidence an
+    /// earlier launch left behind, so proof never outlives the process it
+    /// describes. Best-effort — a failed write simply leaves the capability
+    /// unproven. Internal for tests.</summary>
+    internal static void RecordPresetCapability(string capabilityPath, string? presetPath)
+    {
+        if (presetPath is null)
+        {
+            DeletePresetCapabilityFile(capabilityPath);
+            return;
+        }
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(capabilityPath)!);
+            File.WriteAllText(capabilityPath, presetPath);
+        }
+        catch (Exception ex) { Log.Warn(ex, "best-effort preset-capability file write failed"); }
+    }
+
+    /// <summary>The preset path the managed server was launched with, per the
+    /// capability sidecar — or <see langword="null"/> when there is no positive
+    /// evidence (missing/unreadable/empty sidecar). Internal for tests.</summary>
+    internal static string? ReadPresetCapabilityFile(string capabilityPath)
+    {
+        try
+        {
+            if (!File.Exists(capabilityPath)) return null;
+            var text = File.ReadAllText(capabilityPath).Trim();
+            return text.Length == 0 ? null : text;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn(ex, "preset-capability file read failed");
+            return null;
+        }
+    }
+
+    /// <summary>Deletes <paramref name="capabilityPath"/> if present. Best-effort.
+    /// Internal for tests.</summary>
+    internal static void DeletePresetCapabilityFile(string capabilityPath)
+    {
+        try { if (File.Exists(capabilityPath)) File.Delete(capabilityPath); }
+        catch (Exception ex) { Log.Warn(ex, "best-effort preset-capability file delete failed"); }
+    }
+
+    /// <summary>
+    /// The adoptable preset capability of a MANAGED server: positive only when
+    /// a live managed PID (ownership — supplied by the caller from a single
+    /// <see cref="ReadLiveManagedPid"/> read) is paired with the capability
+    /// sidecar (proof the process was handed <c>--models-preset</c>). A
+    /// managed PID without the sidecar — a legacy instance, or one whose
+    /// preset write failed and launched without the flag — is unknown
+    /// capability and stays conservative: no preset claim. External servers
+    /// (no live managed PID) never carry the capability, and a stale sidecar
+    /// from a server that is no longer ours is cleaned up. Internal for tests.
+    /// </summary>
+    internal static bool TryAdoptPresetCapability(
+        bool hasLiveManagedPid, string capabilityPath)
+    {
+        if (!hasLiveManagedPid)
+        {
+            // Nothing managed is running: whatever the sidecar recorded is
+            // stale evidence and must not outlive its server.
+            DeletePresetCapabilityFile(capabilityPath);
+            return false;
+        }
+        return ReadPresetCapabilityFile(capabilityPath) is not null;
+    }
+
+    /// <summary>
+    /// Whether an adoption carries the <c>--models-preset</c> capability into
+    /// the running-server identity: managed + positively proven. Unknown
+    /// legacy capability (managed without evidence) is deliberately false —
+    /// pins must not be kept on inference. Internal for tests.
+    /// </summary>
+    internal static bool AdoptionUsesModelPresets(bool isManaged, bool hasCapabilityEvidence)
+        => isManaged && hasCapabilityEvidence;
 
     /// <summary>
     /// Path of the llama.cpp <c>--models-preset</c> INI the app generates from
@@ -1617,11 +2258,11 @@ public sealed class LlamaManager
 
     /// <summary>
     /// Renders the llama.cpp <c>--models-preset</c> INI: one
-    /// <c>[repo:quant]</c> section per model that has a custom context length
-    /// and/or a speculative-decoding spec type, as
-    /// <c>ctx-size = N</c> / <c>spec-type = draft-…</c> lines. A model with
-    /// both appears once with both lines. Ids that can't head a section
-    /// safely (brackets, control characters) and values that can't sit on a
+    /// <c>[id]</c> section per model, merging custom context lengths,
+    /// speculative-decoding types, and enrolled model/sidecar paths.
+    /// Repeated sections would discard earlier keys in llama.cpp's parser.
+    /// Ids that can't head a section safely (brackets, control characters)
+    /// and values that can't sit on a
     /// line safely are dropped rather than rendered — see
     /// <see cref="IsSafeSectionId"/>/<see cref="IsSafeIniValue"/>. Pure so the
     /// exact shape — the section spelling and key names the router's INI
@@ -1630,29 +2271,31 @@ public sealed class LlamaManager
     /// </summary>
     internal static string RenderModelsPresetIni(
         IEnumerable<KeyValuePair<string, int>> contextLengths,
-        IEnumerable<KeyValuePair<string, string>>? speculativeTypes = null)
+        IEnumerable<KeyValuePair<string, string>>? speculativeTypes = null,
+        IEnumerable<EnrolledFolderModel>? enrolledModels = null)
     {
+        var contexts = contextLengths.Where(kv => kv.Value > 0).ToDictionary();
         var spec = speculativeTypes?.Where(kv => IsSafeIniValue(kv.Value)).ToDictionary() ?? [];
+        var enrolled = enrolledModels?.ToDictionary(model => model.Name) ?? [];
 
         var sb = new StringBuilder();
-        foreach (var (id, ctx) in contextLengths)
-        {
-            if (ctx <= 0 || !IsSafeSectionId(id)) continue;
-            sb.Append('[').Append(id).Append(']').Append('\n');
-            sb.Append("ctx-size = ").Append(ctx).Append('\n');
-            if (spec.TryGetValue(id, out var specType))
-            {
-                sb.Append("spec-type = ").Append(specType).Append('\n');
-                spec.Remove(id);
-            }
-            sb.Append('\n');
-        }
-        // Models with only a spec type (no custom context length).
-        foreach (var (id, specType) in spec)
+        foreach (var id in contexts.Keys.Concat(spec.Keys).Concat(enrolled.Keys).Distinct(StringComparer.Ordinal))
         {
             if (!IsSafeSectionId(id)) continue;
             sb.Append('[').Append(id).Append(']').Append('\n');
-            sb.Append("spec-type = ").Append(specType).Append('\n').Append('\n');
+            if (contexts.TryGetValue(id, out var ctx))
+                sb.Append("ctx-size = ").Append(ctx).Append('\n');
+            if (spec.TryGetValue(id, out var specType))
+                sb.Append("spec-type = ").Append(specType).Append('\n');
+            if (enrolled.TryGetValue(id, out var model))
+            {
+                sb.Append("model = ").Append(model.ModelPath).Append('\n');
+                if (model.MmprojPath is not null)
+                    sb.Append("mmproj = ").Append(model.MmprojPath).Append('\n');
+                if (model.DraftPath is not null)
+                    sb.Append("spec-draft-model = ").Append(model.DraftPath).Append('\n');
+            }
+            sb.Append('\n');
         }
         return sb.ToString();
     }
@@ -1691,14 +2334,40 @@ public sealed class LlamaManager
     /// the flag at launch, the reload endpoint re-reads nothing and the entry
     /// would only engage after an app restart. An empty INI parses to zero
     /// sections server-side. Null only when the write fails (the server then
-    /// launches without the flag — best-effort).
+    /// launches without the flag — best-effort). The user-owned overrides in
+    /// <c>models.user.ini</c> (see <see cref="UserModelOverrides"/>) are merged
+    /// into the rendered bytes before the write, so the file the server reads
+    /// always carries the user's wins — staged here, published only after the
+    /// server accepts them. Returns the path (null when the write failed) plus
+    /// the <see cref="UserModelOverrides.Generation"/> the bytes now on disk
+    /// carry: the exact revision a server acceptance of this file commits to,
+    /// and the only generation the surrounding transaction may publish.
     /// </summary>
-    private async Task<string?> WriteContextPresetsIniAsync()
+    private async Task<(string? Path, long Generation)> WriteContextPresetsIniAsync()
     {
         await _presetWriteGate.WaitAsync();
         try
         {
-            var contexts = ModelContextLengths;
+            return await WriteContextPresetsIniCoreAsync();
+        }
+        finally
+        {
+            _presetWriteGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// <see cref="WriteContextPresetsIniAsync"/> without the gate: the reload
+    /// transaction's own write, made while it already holds
+    /// <see cref="_presetWriteGate"/> across write → request → publish. The
+    /// caller MUST hold the gate; every other writer (including the recovery's
+    /// restart) uses the gated wrapper and acquires it fresh — the transaction
+    /// releases the gate before recovery runs, so the gate is never re-entered
+    /// and cannot deadlock against itself.
+    /// </summary>
+    private async Task<(string? Path, long Generation)> WriteContextPresetsIniCoreAsync()
+    {
+        var contexts = ModelContextLengths;
             var specs = ModelSpeculativeTypes;
 
             // Snapshot the dictionaries under their locks before rendering: both
@@ -1747,24 +2416,38 @@ public sealed class LlamaManager
             contextItems = FilterExistingModels(contextItems, IsBusy, Exists);
             specItems = FilterExistingModels(specItems, IsBusy, Exists);
 
+            string? presetPath;
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(ContextPresetPath)!);
-                File.WriteAllText(ContextPresetPath,
-                    RenderModelsPresetIni(contextItems, specItems) +
-                    EnrolledFolderScanner.RenderSections(enrolled));
-                return ContextPresetPath;
+                // User-owned overrides (models.user.ini) are merged in after the
+                // ghost-filtered render, before the bytes the server reads are
+                // written — the user file wins per key and is itself untouched.
+                // ReloadAndApply only STAGES the override state (sections/raw
+                // for the merge); it never publishes the ctx-size cache — that
+                // happens on PublishOverrides once the server has accepted this
+                // configuration (successful startup / accepted reload).
+                var merged = _overrides.ReloadAndApply(
+                    RenderModelsPresetIni(contextItems, specItems, enrolled));
+                // The override revision these bytes carry, so a rejection of
+                // THIS configuration can be suspended only if the user file is
+                // still the same revision when the rejection arrives (see
+                // RecoverFromPresetRejection).
+                var mergedGeneration = _overrides.Generation;
+                File.WriteAllText(ContextPresetPath, merged);
+                Interlocked.Exchange(ref _writtenOverridesGeneration, mergedGeneration);
+                presetPath = ContextPresetPath;
             }
             catch (Exception ex)
             {
                 Log.Warn(ex, "failed to write model context preset file");
-                return null;
+                presetPath = null;
             }
-        }
-        finally
-        {
-            _presetWriteGate.Release();
-        }
+
+            // The staged revision this write recorded (the last one on a
+            // failed write — nothing newer landed, so the on-disk file still
+            // carries it).
+            return (presetPath, Interlocked.Read(ref _writtenOverridesGeneration));
     }
 
     /// <summary>
@@ -1780,24 +2463,227 @@ public sealed class LlamaManager
     /// (no <c>--models-preset</c> flag) won't read the file — the preference
     /// then takes effect on the next app-launched start.
     /// </summary>
-    public async Task ReloadModelPresetsAsync(CancellationToken cancel = default)
+    /// <returns><see langword="true"/> for running success, or when the
+    /// server is stopped and the regenerated file is simply deferred to its
+    /// next start; <see langword="false"/> on write/reload failure. A
+    /// rejection recovered by suspending the user's overrides and restarting
+    /// the server counts as success. An adopted external server that accepts
+    /// the reload counts as success too, but never publishes override state —
+    /// it runs no <c>--models-preset</c> and applies none of the overrides.</returns>
+    public async Task<bool> ReloadModelPresetsAsync(CancellationToken cancel = default)
     {
-        await WriteContextPresetsIniAsync();
-        if (ServerStatus != ServerState.Running) return;
+        string? presetPath;
+        long stagedGeneration;
+        bool serverRunning, accepted = false, recovered = false;
+        ServerOutputTail? tail = null;
+        var baseline = 0L;
+        long? identityRevision = null;
+
+        // Keep the captured identity alive from before the HTTP request until
+        // recovery (including its restart) finishes. A rejection may kill the
+        // process before the diagnostic arrives on the drain task.
         try
         {
-            using var budget = WithTimeout(TimeSpan.FromSeconds(10), cancel);
-            using var resp = await _http.GetAsync("/models?reload=1", budget.Token);
-            Log.Info($"model context presets reloaded (HTTP {(int)resp.StatusCode})");
+            // Serialize write → request → publish. Release this gate before
+            // recovery: its restart writes through the same gated wrapper.
+            await _presetWriteGate.WaitAsync();
+            try
+            {
+                (presetPath, stagedGeneration) = await WriteContextPresetsIniCoreAsync();
+                serverRunning = ServerStatus == ServerState.Running;
+
+                if (serverRunning)
+                {
+                    var captured = BeginPresetReload();
+                    tail = captured.Tail;
+                    baseline = captured.Baseline;
+                    identityRevision = captured.Revision;
+
+                    try
+                    {
+                        using var budget = WithTimeout(TimeSpan.FromSeconds(10), cancel);
+                        using var resp = await _http.GetAsync("/models?reload=1", budget.Token);
+                        accepted = resp.IsSuccessStatusCode;
+                        Log.Info($"model context presets reloaded (HTTP {(int)resp.StatusCode})");
+                    }
+                    catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+                    {
+                        throw; // caller cancellation: never a recovery trigger
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Debug("model context preset reload failed: " + ex.Message);
+                    }
+
+                    if (ServerLaunch.ShouldPublishOverrides(
+                            presetPath is not null, accepted, captured.UsesPresets))
+                    {
+                        // Both the staged generation and accepting identity
+                        // must still be current; neither guard replaces the other.
+                        PublishOverrides(stagedGeneration, captured.Revision);
+                    }
+                }
+            }
+            finally
+            {
+                _presetWriteGate.Release();
+            }
+
+            // Never acquire _ensureGate or restart while holding the writer.
+            // Cancellation cannot suspend overrides or trigger a retry.
+            if (serverRunning && !accepted && !cancel.IsCancellationRequested)
+                recovered = await TryRecoverFromReloadRejectionAsync(
+                    tail, baseline, stagedGeneration, cancel);
+
+            return ServerLaunch.ReloadSucceeded(
+                presetPath is not null, serverRunning, accepted, recovered);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        finally
         {
-            Log.Debug("model context preset reload failed: " + ex.Message);
+            if (identityRevision.HasValue) EndPresetReload(identityRevision.Value);
         }
     }
 
+    /// <summary>
+    /// The reload-side recovery: after a rejected/refused
+    /// <c>GET /models?reload=1</c>, wait briefly for a preset-rejection
+    /// diagnostic that is NEW on the observed spawn's tail (revision-latched,
+    /// so it survives the tail's 20-line eviction and never matches output
+    /// from before the reload), then suspend the user's overrides for the
+    /// exact rejected revision, kill/reap the spawn and restart the server
+    /// once. False — with no side effects — on anything less: no active user
+    /// overrides (nothing to suspend), no current spawn, an old rejection, no
+    /// new diagnostic within the wait, a caller cancellation, or an identity
+    /// change under the gate. The rejected option comes from the latched
+    /// <see cref="ServerOutputTail.LatestRejection"/>, never from re-parsing
+    /// the bounded startup <see cref="ServerOutputTail.Snapshot"/> — the
+    /// diagnostic's line may already be evicted, and a rejection that arrives
+    /// while the wait is running must reach the recovery just the same.
+    /// </summary>
+    private async Task<bool> TryRecoverFromReloadRejectionAsync(
+        ServerOutputTail? tail, long baselineRevision, long writtenGeneration,
+        CancellationToken cancel)
+    {
+        // Never recover generic reload failures, and never without user
+        // overrides actually in play — the app's own preset keys are always
+        // known-good.
+        if (tail is null || !_overrides.HasActiveOverrides) return false;
+
+        try
+        {
+            if (!await tail.WaitForNewRejectionAsync(baselineRevision, TimeSpan.FromSeconds(2), cancel))
+                return false;
+
+            // Cancellation is never a recovery trigger: re-check before any
+            // suspension/retry side effect — the wait above may have raced a
+            // rejection in just as the caller gave up.
+            if (cancel.IsCancellationRequested) return false;
+
+            // The latched diagnostic, not the bounded snapshot: its line may
+            // have been evicted by the wait's own chatter, and it carries the
+            // revision that proved it is the NEW rejection we waited for.
+            if (tail.LatestRejection is not { } rejection || rejection.Revision <= baselineRevision)
+                return false;
+
+            // Teardown + the single restart run under one _ensureGate
+            // acquisition (never recursive): the reload path doesn't hold it
+            // yet.
+            await _ensureGate.WaitAsync(cancel);
+            try
+            {
+                // Re-check after the wait for the gate: it may have raced the
+                // caller's cancellation too.
+                if (cancel.IsCancellationRequested) return false;
+
+                if (!RecoverFromPresetRejection(
+                        rejection.Option, tail, writtenGeneration))
+                    return false;
+
+                // One restart, strictly: the retry pass runs with recovery
+                // disabled.
+                return await StartServerCoreAsync(
+                    allowPresetRecovery: false, ownsEnsureGate: true, cancelPendingAutoRestart: true, cancel);
+            }
+            finally { _ensureGate.Release(); }
+        }
+        catch (OperationCanceledException)
+        {
+            // Caller cancellation never triggers a recovery (the waits above
+            // return false on timeout / cancellation) and never escapes this
+            // side path — callers of the fetch/reload see it as an ordinary
+            // failure.
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// The one-shot preset-rejection recovery: suspends the user's
+    /// <c>models.user.ini</c> overrides (the refused option is remembered for
+    /// the warning row; the file's next edit re-enables them), then kills and
+    /// reaps this app's spawned server so a clean relaunch is possible.
+    /// The relaunch itself is the CALLER's job (one more
+    /// <see cref="StartServerCoreAsync"/> pass with recovery disabled), keeping
+    /// the retry strictly one-shot. Teardown marks the server Stopped before
+    /// the retry starts; the supervisor cannot adopt the process being reaped
+    /// or surface a Failed toast before the retry's outcome is known.
+    ///
+    /// <para>The caller MUST hold <see cref="_ensureGate"/> (this method never
+    /// acquires it): the gate is taken exactly once around teardown + retry,
+    /// never recursively.</para>
+    ///
+    /// <para>Returns <see langword="false"/> when the process/tail identity
+    /// moved underneath the caller (a stop/adoption or a concurrent recovery
+    /// already replaced the spawn): recovering a different process than the
+    /// one that rejected is never safe — and also when the user file is no
+    /// longer the revision the server rejected (see
+    /// <paramref name="expectedGeneration"/>), where the corrected file must
+    /// not be suspended for a revision it no longer carries.</para>
+    /// </summary>
+    /// <param name="expectedTail">The exact spawn's tail that observed the
+    /// rejection, on either the reload or launch path.</param>
+    /// <param name="expectedGeneration">The
+    /// <see cref="UserModelOverrides.Generation"/> the rejected preset file
+    /// carried (the revision last staged by
+    /// <see cref="WriteContextPresetsIniAsync"/>). The suspension only lands
+    /// if the user file is still that revision — a user edit after the
+    /// rejection advances the generation, and that corrected file is left
+    /// alone for a fresh attempt instead of being suspended.</param>
+    private bool RecoverFromPresetRejection(
+        string rejectedOption, ServerOutputTail expectedTail, long expectedGeneration)
+    {
+        var proc = PreparePresetRecovery(rejectedOption, expectedTail, expectedGeneration);
+        if (proc is null) return false;
+
+        // The process was detached under _tailGate. Never re-read the current
+        // process or PID file here: an observer may already have installed a
+        // replacement. Notifications and blocking teardown stay outside the lock.
+        ServerLaunch.TerminateProcessTree(proc, TimeSpan.FromSeconds(2));
+        return true;
+    }
+
+    internal Process? PreparePresetRecovery(
+        string rejectedOption, ServerOutputTail expectedTail, long expectedGeneration)
+    {
+        Process proc;
+        lock (_tailGate)
+        {
+            if (_serverProcess is null || !ReferenceEquals(_serverTail, expectedTail))
+                return null;
+            if (!_overrides.Suspend(rejectedOption, expectedGeneration))
+                return null;
+
+            Log.Warn($"llama server rejected preset option '{rejectedOption}'");
+            Log.Warn("suspending user model overrides and relaunching without them");
+            proc = _serverProcess;
+            RetireServerIdentityCore();
+        }
+        ServerStatus = ServerState.Stopped;
+        RaiseOverridesStateChanged();
+        return proc;
+    }
+
     /// <summary>Writes <paramref name="pid"/> to the PID file. Best-effort.</summary>
-    private static void WritePidFile(int pid)
+    private void WritePidFile(int pid)
     {
         try
         {
@@ -1811,17 +2697,45 @@ public sealed class LlamaManager
     /// A bounded, thread-safe tail of the server's stderr. The drain task
     /// appends every line; a failed launch reads the tail back so the footer
     /// can say WHY the server died (llama.cpp prints its errors to stderr).
+    /// Internal (and instantiable) for tests.
+    ///
+    /// <para>Besides the 20-line buffer, the tail LATCHES two diagnostics that
+    /// must outlive the buffer: the bind failure and the preset rejection.
+    /// The rejection latch is REVISIONED — every accepted line advances
+    /// <see cref="Revision"/>, and a latched rejection remembers the revision
+    /// its line arrived at — so a caller can tell "a rejection just appeared"
+    /// from "the buffer still shows an old one" even after the line itself has
+    /// been evicted (see <see cref="WaitForNewRejectionAsync"/>). One tail per
+    /// spawned server process; the latch is per-process by construction.</para>
     /// </summary>
-    private sealed class ServerOutputTail
+    internal sealed class ServerOutputTail
     {
         private const int Capacity = 20;
         private readonly object _gate = new();
         private readonly Queue<string> _lines = new();
         private bool _hasBindFailure;
+        private long _revision;
+        private (string Option, long Revision)? _rejection;
 
         public bool HasBindFailure
         {
             get { lock (_gate) return _hasBindFailure; }
+        }
+
+        /// <summary>Total lines ever accepted — monotonic, never rewound by
+        /// buffer eviction. The revision a caller observed before an event is
+        /// its "did anything new happen" baseline.</summary>
+        public long Revision
+        {
+            get { lock (_gate) return _revision; }
+        }
+
+        /// <summary>The most recent preset rejection (option name verbatim,
+        /// with the revision its line arrived at), or <see langword="null"/>
+        /// when none was seen. Survives the 20-line eviction.</summary>
+        public (string Option, long Revision)? LatestRejection
+        {
+            get { lock (_gate) return _rejection; }
         }
 
         public void Add(string line)
@@ -1832,6 +2746,12 @@ public sealed class LlamaManager
                 // Remember the diagnostic so startup can fail immediately
                 // instead of waiting for a health check that can never pass.
                 _hasBindFailure |= ServerLaunch.IsBindFailure(line);
+                // Same for the preset rejection: latched per line, at that
+                // line's revision, so eviction can't erase it and a caller can
+                // wait for a NEW one (see WaitForNewRejectionAsync).
+                if (ServerLaunch.TryGetPresetRejection(line, out var option))
+                    _rejection = (option, _revision + 1);
+                _revision++;
                 _lines.Enqueue(line);
                 while (_lines.Count > Capacity)
                     _lines.Dequeue();
@@ -1846,6 +2766,36 @@ public sealed class LlamaManager
                 return _lines.Count == 0 ? null : string.Join(Environment.NewLine, _lines);
             }
         }
+
+        /// <summary>
+        /// Waits (boundedly) until a preset rejection arrives with a revision
+        /// greater than <paramref name="afterRevision"/> — i.e. one this
+        /// caller has not seen yet, even if an OLDER rejection lingers in the
+        /// snapshot or its line has already been evicted. Returns
+        /// <see langword="false"/> on timeout without one. A rejection already
+        /// latched beyond the baseline answers immediately; the polling step
+        /// only bounds the wait, so tests need no real timing.
+        /// </summary>
+        public async Task<bool> WaitForNewRejectionAsync(
+            long afterRevision, TimeSpan timeout, CancellationToken cancel)
+        {
+            var deadline = DateTime.UtcNow + timeout;
+            while (true)
+            {
+                lock (_gate)
+                {
+                    if (_rejection is not null && _rejection.Value.Revision > afterRevision)
+                        return true;
+                }
+                var remaining = deadline - DateTime.UtcNow;
+                if (remaining <= TimeSpan.Zero) return false;
+                await Task.Delay(remaining > PollInterval ? PollInterval : remaining, cancel);
+            }
+        }
+
+        /// <summary>Upper bound on how long a rejection arriving mid-wait can
+        /// go unnoticed; not a guarantee of anything.</summary>
+        private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(50);
     }
 
     /// <summary>
@@ -1880,7 +2830,7 @@ public sealed class LlamaManager
         return (Drain(proc.StandardOutput, "", null), Drain(proc.StandardError, " stderr", stderrTail));
     }
 
-    private static void DeletePidFile() => DeletePidFile(PidFilePath);
+    private void DeletePidFile() => DeletePidFile(PidFilePath);
 
     /// <summary>Deletes the PID file if present. Best-effort.</summary>
     private static void DeletePidFile(string pidFilePath)
@@ -2027,14 +2977,71 @@ public sealed class LlamaManager
         };
 
     /// <summary>
+    /// Whether adopting a running server must drop the published override
+    /// pins (the <see cref="UserModelOverrides.InvalidatePublishedOverrides"/> step): only a
+    /// preset-capable adoption — live managed ownership PLUS the
+    /// <c>--models-preset</c> capability evidence (see
+    /// <see cref="TryAdoptPresetCapability"/>) — keeps the pins, because that
+    /// is the one adoption that still reads our preset file and holds the
+    /// overrides it accepted. An adoption without the capability (external, or
+    /// a managed server whose capability is unproven) runs no preset of ours:
+    /// its pins are claims no running server holds and must be invalidated.
+    /// Pure so the adoption outcome is testable without a process.
+    /// </summary>
+    internal static bool AdoptionInvalidatesPublishedOverrides(bool usesModelPresets) => !usesModelPresets;
+
+    /// <summary>
     /// Applies a <see cref="DeriveServerStatus"/> result, with logging on the
     /// two transitions that matter operationally: declaring a crash
     /// (<see cref="ServerState.Failed"/>) and confirming/adopting a server
-    /// (<see cref="ServerState.Running"/>).
+    /// (<see cref="ServerState.Running"/>). The loss rule is re-evaluated on
+    /// EVERY failing tick, not just the transition (see
+    /// <see cref="PollFailureRetiresIdentity"/>): a temporary
+    /// <c>/models</c>+<c>/health</c> failure with the identity's managed
+    /// process still live preserves the accepted pins and the identity epoch
+    /// — nothing to republish, the state simply survives — and only a
+    /// CONFIRMED process loss retires the identity, whose pins then die with
+    /// it (see <see cref="RetireServerIdentity"/>). A re-appeared server is
+    /// adopted through the same rule as the startup paths
+    /// (see <see cref="AdoptRunningServer(int, bool)"/>).
     /// </summary>
     private void ApplyPolledStatus(ServerState derived)
     {
-        if (derived == ServerStatus) return;
+        var observed = ServerStatus;
+        if (ServerStatus != observed) return;
+
+        if (_deliberateStop && derived == ServerState.Failed)
+        {
+            CancelScheduledAutoRestart();
+            return;
+        }
+
+        var processAlive = IdentityProcessAlive(out var identityRevision);
+        lock (_tailGate)
+        {
+            if (identityRevision != _serverIdentityRevision) return;
+            if (_pendingPresetRecoveries != 0)
+            {
+                if (derived == ServerState.Failed && PollFailureRetiresIdentity(processAlive))
+                    _deferredRetirementRevision = identityRevision;
+                return;
+            }
+        }
+
+        // The process check may straddle a replacement. Retirement and
+        // adoption revalidate its epoch together with every side effect.
+        if (derived == ServerState.Failed && PollFailureRetiresIdentity(processAlive) &&
+            !RetireServerIdentity(identityRevision))
+            return;
+
+        if (derived == observed) return;
+
+        if (derived == ServerState.Failed
+            && observed == ServerState.Running
+            && PollFailureRetiresIdentity(processAlive)
+            && HandleUnexpectedExit(requireOwnership: true))
+            return;
+
         if (derived == ServerState.Failed)
         {
             Log.Warn("llama server unreachable; declaring it failed (API-polled)");
@@ -2042,9 +3049,225 @@ public sealed class LlamaManager
         }
         else if (derived == ServerState.Running)
         {
+            CancelScheduledAutoRestart();
+            if (observed == ServerState.Failed && PollRecoveryAdoptsServer(processAlive) &&
+                !AdoptRunningServerFromEvidence(identityRevision))
+                return;
             Log.Info($"llama server reachable; {ServerStatus} → Running (API-polled)");
         }
         ServerStatus = derived;
+    }
+
+    /// <summary>
+    /// A managed server died or stopped answering. When auto-restart is on,
+    /// schedule a backoff restart or stop after
+    /// <see cref="ServerRestartPolicy.FailureLimit"/> exits in the window.
+    /// </summary>
+    private bool HandleUnexpectedExit(bool requireOwnership)
+    {
+        if (_deliberateStop || !_autoRestartEnabled) return false;
+        if (requireOwnership && !OwnsManagedServer()) return false;
+
+        var now = DateTime.UtcNow;
+        ServerRestartPolicy.Decision decision;
+        lock (_autoRestartLock)
+        {
+            decision = ServerRestartPolicy.Decide(
+                enabled: true,
+                ServerExitKind.Unexpected,
+                _unexpectedExits,
+                now);
+            _unexpectedExits.Add(now);
+            _unexpectedExits.RemoveAll(at => at > now || now - at >= ServerRestartPolicy.Window);
+        }
+
+        if (_deliberateStop)
+        {
+            lock (_autoRestartLock)
+            {
+                var recorded = _unexpectedExits.LastIndexOf(now);
+                if (recorded >= 0) _unexpectedExits.RemoveAt(recorded);
+            }
+            CancelScheduledAutoRestart();
+            return true;
+        }
+
+        if (!decision.ShouldRestart)
+        {
+            _autoRestartPending = false;
+            if (!decision.Exhausted) return false;
+
+            Log.Warn(
+                $"not auto-restarting: {decision.FailuresInWindow} unexpected exits " +
+                $"within {ServerRestartPolicy.Window.TotalMinutes:0} minutes; leaving the server Failed");
+            FailureMessage = AutoRestartPausedMessage;
+            if (ServerStatus != ServerState.Failed)
+                ServerStatus = ServerState.Failed;
+            return true;
+        }
+
+        Log.Info(
+            $"llama server exited unexpectedly; auto-restart in {decision.Delay.TotalSeconds:0.#}s " +
+            $"(attempt {decision.FailuresInWindow} of {ServerRestartPolicy.MaxRestarts})");
+        var token = ArmAutoRestart();
+        FailureMessage = AutoRestartingMessage;
+        if (ServerStatus != ServerState.Failed)
+            ServerStatus = ServerState.Failed;
+
+        _ = Task.Run(() => AutoRestartAfterDelayAsync(decision.Delay, decision.FailuresInWindow, token));
+        return true;
+    }
+
+    private bool OwnsManagedServer()
+    {
+        if (_serverProcess is not null) return true;
+        return ReadPidFile(PidFilePath) is not null;
+    }
+
+    private CancellationToken ArmAutoRestart()
+    {
+        lock (_autoRestartLock)
+        {
+            _autoRestartCts?.Cancel();
+            var cts = new CancellationTokenSource();
+            _autoRestartCts = cts;
+            _autoRestartPending = true;
+            return cts.Token;
+        }
+    }
+
+    private void CancelScheduledAutoRestart()
+    {
+        lock (_autoRestartLock)
+        {
+            _autoRestartPending = false;
+            _autoRestartCts?.Cancel();
+            _autoRestartCts = null;
+        }
+    }
+
+    private async Task AutoRestartAfterDelayAsync(TimeSpan delay, int attempt, CancellationToken token)
+    {
+        try
+        {
+            await Task.Delay(delay, token);
+            if (token.IsCancellationRequested)
+                return;
+            if (_deliberateStop || !_autoRestartEnabled)
+            {
+                _autoRestartPending = false;
+                return;
+            }
+
+            Log.Info(
+                $"auto-restarting the llama server after an unexpected exit " +
+                $"(attempt {attempt} of {ServerRestartPolicy.MaxRestarts})");
+
+            await _ensureGate.WaitAsync(CancellationToken.None);
+            try
+            {
+                if (_deliberateStop || !_autoRestartEnabled)
+                {
+                    _autoRestartPending = false;
+                    return;
+                }
+                if (ServerStatus is ServerState.Running or ServerState.Starting or ServerState.Stopped)
+                {
+                    _autoRestartPending = false;
+                    return;
+                }
+
+                var started = await StartServerCoreAsync(
+                    allowPresetRecovery: true, ownsEnsureGate: true, cancelPendingAutoRestart: false, CancellationToken.None);
+                if (started || ServerStatus is ServerState.Running or ServerState.Starting)
+                {
+                    _autoRestartPending = false;
+                    return;
+                }
+
+                if (!HandleUnexpectedExit(requireOwnership: false))
+                    _autoRestartPending = false;
+            }
+            finally { _ensureGate.Release(); }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            if (!token.IsCancellationRequested)
+                _autoRestartPending = false;
+            Log.Warn(ex, "auto-restart failed");
+        }
+    }
+
+    /// <summary>
+    /// What a failing poll — a failed <c>GET /models</c> fetch confirmed by a
+    /// failed <c>/health</c> probe — does to the server identity. A
+    /// <b>transient</b> failure (the identity's managed process — the spawned
+    /// child or the adopted managed PID — is still live) preserves everything:
+    /// the accepted pins and the identity epoch survive untouched, so no poll
+    /// republishes what never died. Only a <b>confirmed process loss</b>
+    /// retires the identity (see <see cref="RetireServerIdentity"/>), which
+    /// advances the epoch and drops the pins with it. Unknown liveness (an
+    /// external adoption — nothing of ours to observe, or a process check that
+    /// could not run) is never "confirmed", so it preserves too: the
+    /// re-adoption on recovery is what settles a replaced server. Pure so the
+    /// transient-versus-loss rule is testable without a process.
+    /// </summary>
+    internal static bool PollFailureRetiresIdentity(bool? identityProcessAlive)
+        => identityProcessAlive == false;
+
+    /// <summary>
+    /// Whether a Failed → Running recovery adopts the answering server (see
+    /// <see cref="AdoptRunningServerFromEvidence"/>): everything except a
+    /// verifiably live identity process — a live spawn/managed PID means the
+    /// SAME server is back after a transient failure, and its identity, pins
+    /// and epoch simply survive; anything else (confirmed loss, an external
+    /// identity, an unverifiable process) means the answer may come from a
+    /// server this identity never tracked. Pure so the rule is testable
+    /// without a process.
+    /// </summary>
+    internal static bool PollRecoveryAdoptsServer(bool? identityProcessAlive)
+        => identityProcessAlive != true;
+
+    /// <summary>
+    /// Whether the current server identity's managed process is still alive —
+    /// the spawned child's own handle (definitive), or the managed PID an
+    /// adopted identity carries (see <see cref="ReadLiveManagedPid"/>). Null
+    /// when there is nothing of ours to observe (an external adoption) or the
+    /// process cannot be checked — never a confirmation of loss. The process
+    /// and epoch are captured together under <see cref="_tailGate"/>. Callers
+    /// must revalidate that epoch when acting on the liveness result, since
+    /// the identity may change while the process check runs.
+    /// </summary>
+    private bool? IdentityProcessAlive(out long identityRevision)
+    {
+        Process? proc;
+        int managedPid;
+        lock (_tailGate)
+        {
+            proc = _serverProcess;
+            managedPid = _serverManagedPid;
+            identityRevision = _serverIdentityRevision;
+        }
+
+        // The spawned child's own handle answers definitively.
+        if (proc is not null) return !proc.HasExited;
+
+        // An adopted identity carries only its managed PID (validated as ours
+        // at adoption): the process itself is the liveness signal. Gone is
+        // confirmed; anything that prevents the check is unknown.
+        if (managedPid == 0) return null;
+        try
+        {
+            using var adopted = Process.GetProcessById(managedPid);
+            return !adopted.HasExited;
+        }
+        catch (ArgumentException) { return false; } // no such process — confirmed loss
+        catch (Exception ex)
+        {
+            Log.Warn(ex, $"managed-server liveness check failed (pid {managedPid})");
+            return null;
+        }
     }
 
     // ---- Supervisor poll pacing / change detection ----
@@ -2096,7 +3319,10 @@ public sealed class LlamaManager
                 !string.Equals(x.Path, y.Path, StringComparison.Ordinal) ||
                 !string.Equals(x.Source, y.Source, StringComparison.Ordinal) ||
                 x.CanRemove != y.CanRemove ||
-                x.SupportsImage != y.SupportsImage)
+                x.SupportsImage != y.SupportsImage ||
+                !x.InputModalities.SequenceEqual(y.InputModalities, StringComparer.Ordinal) ||
+                x.IsFailed != y.IsFailed ||
+                x.LoadExitCode != y.LoadExitCode)
                 return false;
         }
         return true;
@@ -2979,11 +4205,53 @@ public sealed class LlamaManager
     /// is a valid answer from a living server. Not running is not a failure:
     /// callers get a valid empty list. Public callers keep the non-throwing
     /// empty-list-on-anything contract via <see cref="GetModelsAsync"/>.
+    ///
+    /// <para>A failed <c>reload</c> fetch additionally gets the one-shot
+    /// preset-rejection recovery (see
+    /// <see cref="TryRecoverFromReloadRejectionAsync"/>): the reload endpoint
+    /// is what re-reads the preset file, so its failure is where a rejected
+    /// <c>models.user.ini</c> option surfaces. Its identity is retained until
+    /// recovery finishes, so supervisor retirement cannot erase the evidence.
+    /// Ordinary <c>reload: false</c> polling — the supervisor's liveness tick —
+    /// neither retains an identity nor triggers recovery; caller cancellation
+    /// never triggers recovery either.</para>
+    ///
+    /// <para>A SUCCESSFUL <c>reload</c> is an acceptance like any other: the
+    /// router re-read the preset file and took it, so on a preset-consuming
+    /// server the staged generation captured for this fetch is published —
+    /// including after an earlier failed reload, whose staged revision is
+    /// exactly what this fetch's re-read accepted. The guarded publish commits
+    /// only the captured revision (see
+    /// <see cref="PublishOverrides(long, long)"/>), never a newer one a racing write
+    /// staged mid-request.</para>
     /// </summary>
     private async Task<IReadOnlyList<ServerModel>?> FetchModelsAsync(bool reload, CancellationToken cancel)
     {
         if (ServerStatus != ServerState.Running)
             return [];
+
+        // Baseline before the request, so only a rejection THIS fetch provokes
+        // can trigger recovery (same rule as ReloadModelPresetsAsync). The
+        // staged override generation is captured for the same reason: a
+        // recovery may only suspend the exact revision the on-disk preset
+        // file carries — and an accepted reload publishes exactly that
+        // revision. The identity revision and preset capability are captured
+        // together, exactly like ReloadModelPresetsAsync: the guarded publish
+        // refuses an acceptance that straddled a true identity change (see
+        // PublishOverrides(long, long)).
+        ServerOutputTail? tail = null;
+        var baseline = 0L;
+        var writtenGeneration = Interlocked.Read(ref _writtenOverridesGeneration);
+        var usesPresets = false;
+        var identityRevision = 0L;
+        if (reload)
+        {
+            var captured = BeginPresetReload();
+            tail = captured.Tail;
+            usesPresets = captured.UsesPresets;
+            identityRevision = captured.Revision;
+            baseline = captured.Baseline;
+        }
 
         try
         {
@@ -2991,11 +4259,32 @@ public sealed class LlamaManager
             using var resp = await _http.GetAsync(reload ? "/models?reload=1" : "/models", budget.Token);
             resp.EnsureSuccessStatusCode();
             await using var stream = await resp.Content.ReadAsStreamAsync(cancel);
-            return await ParseModelsAsync(stream, cancel);
+            var models = await ParseModelsAsync(stream, cancel);
+            if (reload && models is not null && usesPresets)
+            {
+                // The reload re-read the preset file and took it: the staged
+                // revision becomes the accepted configuration — same rule as
+                // ReloadModelPresetsAsync's publish (an adopted server and a
+                // failed parse are deliberately excluded). The guarded publish
+                // also refuses a stop/adoption/retirement that raced this
+                // response — a retired identity's acceptance is never claimed.
+                PublishOverrides(writtenGeneration, identityRevision);
+            }
+            return models;
         }
         catch
         {
-            return null; // failed fetch — deliberately distinct from an empty model list
+            // Failed fetch — deliberately distinct from an empty model list.
+            // Only an explicit reload may recover, and never on caller
+            // cancellation.
+            if (reload && !cancel.IsCancellationRequested)
+                await TryRecoverFromReloadRejectionAsync(
+                    tail, baseline, writtenGeneration, cancel);
+            return null;
+        }
+        finally
+        {
+            if (reload) EndPresetReload(identityRevision);
         }
     }
 
@@ -3688,22 +4977,94 @@ public sealed class LlamaManager
 
     private enum ResolutionKind { Missing, Managed, External }
 
-    private record Resolution(ResolutionKind Kind, string? Path);
+    private record Resolution(ResolutionKind Kind, string? Path, string? Version);
 
     /// <summary>
-    /// Resolves the active <c>llama</c> binary with a single <c>which</c>-style
-    /// PATH lookup (<see cref="FindOnPath(string)"/>). A hit under the install
-    /// dir is the app-managed installation; a hit anywhere else is the user's
-    /// own external installation; no hit is <see cref="ResolutionKind.Missing"/>.
+    /// Resolves the active <c>llama</c> binary from a single <c>which</c>-style
+    /// PATH lookup (<see cref="FindOnPath(string)"/>) plus the managed install
+    /// (<see cref="ExistingManagedBinary"/>). A hit under the install dir is
+    /// the app-managed installation; a hit anywhere else is the user's own
+    /// external installation; no hit is <see cref="ResolutionKind.Missing"/>.
+    /// When both exist, a supported external engine wins (see
+    /// <see cref="PreferManagedBinary"/>) — PATH order must not let the binary
+    /// the app installed shadow the user's own engine. Only an external engine
+    /// below the pinned runtime (see <see cref="IsSupportedExternalEngine"/>),
+    /// or one whose version cannot be read, falls back
+    /// to the managed install. The chosen binary's version is read here (the
+    /// same <c>--version</c> spawn the choice needs) so callers never re-spawn
+    /// it.
     /// </summary>
-    private static Resolution Resolve()
+    private static async Task<Resolution> ResolveAsync(CancellationToken cancel)
     {
-        if (FindOnPath("llama.exe") is { } found)
+        if (await SelectBinaryAsync(FindOnPath("llama.exe"), ExistingManagedBinary(), cancel) is { } chosen)
             return new Resolution(
-                IsManagedPath(found) ? ResolutionKind.Managed : ResolutionKind.External, found);
+                IsManagedPath(chosen.Path) ? ResolutionKind.Managed : ResolutionKind.External,
+                chosen.Path, chosen.Version);
 
-        return new Resolution(ResolutionKind.Missing, null);
+        return new Resolution(ResolutionKind.Missing, null, null);
     }
+
+    /// <summary>The managed binary when the install actually produced it
+    /// (its file exists on disk), else null.</summary>
+    private static string? ExistingManagedBinary()
+    {
+        var candidate = Path.Combine(ManagedDir, "llama.exe");
+        return File.Exists(candidate) ? candidate : null;
+    }
+
+    /// <summary>
+    /// Applies <see cref="PreferManagedBinary"/> to a live PATH hit and the
+    /// managed binary, returning the chosen binary with its version line so
+    /// the choice and the callers' version display share one
+    /// <c>--version</c> spawn per binary: the PATH hit's version both decides
+    /// the choice and is reused when the PATH hit wins; only a managed
+    /// fallback needs a second read. Null when neither candidate exists.
+    /// </summary>
+    private static async Task<(string Path, string? Version)?> SelectBinaryAsync(
+        string? pathHit, string? managedHit, CancellationToken cancel)
+    {
+        if (pathHit is null && managedHit is null) return null;
+
+        var pathHitVersion = pathHit is null ? null : await ReadVersionAsync(pathHit, cancel);
+        var chosen = PreferManagedBinary(pathHit, managedHit, pathHitVersion)!;
+        var version = pathHit is not null &&
+                      string.Equals(chosen, pathHit, StringComparison.OrdinalIgnoreCase)
+            ? pathHitVersion
+            : await ReadVersionAsync(chosen, cancel);
+        return (chosen, version);
+    }
+
+    /// <summary>
+    /// Binary-selection rule, pure for tests: a PATH hit wins over the managed
+    /// install only when it satisfies the pinned runtime contract — a build of
+    /// at least <see cref="LlamaVersion.LLAMA_VERSION"/> (see
+    /// <see cref="IsSupportedExternalEngine"/>) — because an older or
+    /// unreadable external engine would die at launch on the app's launch
+    /// flags. For those the managed install wins instead, and after an install
+    /// an older external hit earlier on PATH is never reselected. When only one
+    /// candidate exists it wins whatever its build: there is nothing to fall
+    /// back to (the Ensure pin check still refuses to launch an unsupported
+    /// engine and installs the pinned build instead). <paramref name="pathHitVersion"/> is the PATH hit's
+    /// <c>--version</c> line; it only decides the outcome when both candidates
+    /// exist.
+    /// </summary>
+    internal static string? PreferManagedBinary(string? pathHit, string? managedHit, string? pathHitVersion)
+        => pathHit is not null && IsSupportedExternalEngine(pathHitVersion)
+            ? pathHit
+            : managedHit ?? pathHit;
+
+    /// <summary>
+    /// The launch floor for engines the app did not install, pure for tests:
+    /// the app always passes its pinned flag set (see
+    /// <see cref="BuildServeArguments"/>) and only builds at or above the
+    /// pinned runtime <see cref="LlamaVersion.LLAMA_VERSION"/> accept it. Newer
+    /// user-managed engines pass too — the pin is a floor, never a downgrade.
+    /// An unreadable version — <see cref="LlamaVersion.ParseInstalledBuild"/>
+    /// returns null — is rejected: it could be anything, including a build
+    /// that dies on the flags with no diagnosable failure.
+    /// </summary>
+    internal static bool IsSupportedExternalEngine(string? versionLine)
+        => LlamaVersion.IsPinnedOrNewer(versionLine);
 
     /// <summary>
     /// <c>which llama.exe</c>: resolves the absolute path of
@@ -3721,6 +5082,27 @@ public sealed class LlamaManager
             Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.User),
             Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.Machine));
 
+    private static string EffectivePath() => EffectivePath(
+        Environment.GetEnvironmentVariable("PATH"),
+        Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.User),
+        Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.Machine));
+
+    internal static string EffectivePath(string? processPath, string? userPath, string? machinePath)
+    {
+        var directories = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var pathEnv in new[] { processPath, userPath, machinePath })
+        {
+            if (string.IsNullOrEmpty(pathEnv)) continue;
+            foreach (var rawDir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                var dir = rawDir.Trim().Trim('"');
+                if (dir.Length > 0 && !dir.Contains('\0') && seen.Add(dir)) directories.Add(dir);
+            }
+        }
+        return string.Join(Path.PathSeparator, directories);
+    }
+
     /// <summary>
     /// Pure core of <see cref="FindOnPath(string)"/>: searches the three PATH
     /// lists in order (process, user, machine), first hit wins, directories
@@ -3729,21 +5111,15 @@ public sealed class LlamaManager
     /// </summary>
     internal static string? FindOnPath(string exeName, string? processPath, string? userPath, string? machinePath)
     {
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var pathEnv in new[] { processPath, userPath, machinePath })
+        foreach (var dir in EffectivePath(processPath, userPath, machinePath).Split(
+                     Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
         {
-            if (string.IsNullOrEmpty(pathEnv)) continue;
-            foreach (var rawDir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            try
             {
-                var dir = rawDir.Trim().Trim('"');
-                if (dir.Length == 0 || !seen.Add(dir)) continue;
-                try
-                {
-                    var candidate = Path.Combine(dir, exeName);
-                    if (File.Exists(candidate)) return candidate;
-                }
-                catch { /* Malformed PATH entry — skip. */ }
+                var candidate = Path.Combine(dir, exeName);
+                if (File.Exists(candidate)) return candidate;
             }
+            catch { /* Malformed PATH entry — skip. */ }
         }
         return null;
     }
@@ -3819,7 +5195,7 @@ public sealed class LlamaManager
         var sha256 = InstallScriptIntegrity.Sha256Hex(scriptBytes);
         // Logged so a failed install can be correlated with exactly what ran.
         // The script itself never touches the disk — see EncodeCommand.
-        Log.Info($"install.ps1 downloaded from {InstallScriptUrl}: {scriptBytes.Length} bytes, sha256={sha256}");
+        Log.Info($"install.ps1 downloaded from {InstallScriptUrl}: {scriptBytes.Length} bytes, sha256={sha256}, LLAMA_VERSION={LlamaVersion.LLAMA_VERSION}");
 
         // Fileless execution: base64(UTF-16LE) of the validated script for
         // PowerShell's -EncodedCommand. Nothing is written to disk — the
@@ -3845,6 +5221,12 @@ public sealed class LlamaManager
             RedirectStandardError = true,
         };
 
+        // install.ps1 selects the release bucket to download from the
+        // LLAMA_VERSION environment variable — inject the pinned tag into the
+        // child's environment (never by editing the script bytes). Every
+        // install funnels through here, so every install delivers the pin.
+        psi.Environment["LLAMA_VERSION"] = LlamaVersion.LLAMA_VERSION;
+
         // -EncodedCommand runs the in-memory payload without a script
         // file. -ExecutionPolicy Bypass is kept for parity with the old
         // -File launch (and in case the script ever invokes nested
@@ -3857,7 +5239,7 @@ public sealed class LlamaManager
         psi.ArgumentList.Add("-EncodedCommand");
         psi.ArgumentList.Add(encodedScript);
 
-        Log.Info($"running install.ps1 from {InstallScriptUrl}");
+        Log.Info($"running install.ps1 from {InstallScriptUrl} (LLAMA_VERSION={LlamaVersion.LLAMA_VERSION})");
         using var proc = new Process();
         proc.StartInfo = psi;
         if (!proc.Start())

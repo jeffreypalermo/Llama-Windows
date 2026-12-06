@@ -140,14 +140,15 @@ public sealed class Settings
 
     /// <summary>
     /// Maximum number of models the llama server loads simultaneously in
-    /// router mode: 1 (the default) keeps a single model resident, avoiding
-    /// cumulative VRAM/RAM exhaustion while trying several models; 0 means
-    /// unlimited, and any other positive value sets a higher cap. Handed to
-    /// the server as <c>--models-max</c> at launch (see
-    /// <see cref="Llama.LlamaManager.MaxLoadedModels"/>), so a changed value
-    /// takes effect on the next server start.
+    /// router mode. 0 (the default) bounds residency by memory instead of by
+    /// count: the router keeps models loaded while their combined memory fits,
+    /// always reserving a 1024 MiB margin — it does not mean unbounded memory
+    /// use. Any positive value is an explicit cap on the number of models
+    /// loaded at once. Handed to the server as <c>--models-max</c> at launch
+    /// (see <see cref="Llama.LlamaManager.MaxLoadedModels"/>), so a changed
+    /// value takes effect on the next server start.
     /// </summary>
-    public int MaxLoadedModels { get; set; } = 1;
+    public int MaxLoadedModels { get; set; } = 0;
 
     /// <summary>
     /// KV cache quantization type for the key tensor, handed to the server as
@@ -177,6 +178,18 @@ public sealed class Settings
     /// with an error, which the app surfaces as the failure reason.
     /// </summary>
     public string CustomServeArguments { get; set; } = "";
+
+    /// <summary>
+    /// When true, Llama starts the managed llama server again after it exits
+    /// unexpectedly (a crash, or the process being killed from outside the
+    /// app). Off by default. A manual Stop, a restart caused by saving
+    /// settings, and quitting Llama do not count — those are intentional.
+    /// Several failures in a short window stop the retries and leave the
+    /// server failed until the user starts it. Applied live: the manager
+    /// reads it from <see cref="Llama.LlamaManager.AutoRestartOnUnexpectedExit"/>
+    /// and a change does not restart a server that is already running.
+    /// </summary>
+    public bool AutoRestartServer { get; set; }
 
     /// <summary>
     /// Whether Llama should launch automatically when the user signs in to

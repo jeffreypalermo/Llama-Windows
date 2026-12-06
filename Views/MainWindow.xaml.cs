@@ -9,6 +9,7 @@ using LlamaApp.Llama;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Windows.Graphics;
+using Windows.UI.ViewManagement;
 using WinRT.Interop;
 
 namespace LlamaApp.Views
@@ -200,6 +201,14 @@ namespace LlamaApp.Views
         /// <c>OnStateChanged</c>).
         /// </summary>
         private string? _lastBinaryPath;
+
+        // Runtime-update pulse state for the footer dot (see
+        // UpdateServerStatusUI): whether the ServerUpdatePulse storyboard is
+        // currently running (edge-trigger bookkeeping), and the Windows
+        // "Show animations in Windows" switch — off means reduced motion, so
+        // the update state renders as the static warm dot and never pulses.
+        private bool _serverUpdatePulseRunning;
+        private readonly UISettings _uiSettings = new();
 
         // Delete-confirmation context: the trash button's attached Flyout opens
         // automatically on click; LocalModelDelete_Click captures the row's model
@@ -458,6 +467,7 @@ namespace LlamaApp.Views
                 if (existing is not null)
                 {
                     reused.Add(existing);
+                    existing.ApplyInputModalities(sm.InputModalities);
                     existing.IsLoaded = sm.IsLoaded;
                     existing.IsDownloading = sm.IsDownloading;
                     item = existing;
@@ -527,7 +537,6 @@ namespace LlamaApp.Views
                 Parameters = matched?.Parameters ?? "",
                 Size = matched?.Size ?? "",
                 License = matched?.License ?? "",
-                Vision = sm.SupportsImage, // authoritative — from the server
                 Downloadable = false,
                 Brand = brand,
                 Logo = ModelItem.ResolveLogoOrGeneric(brand),
@@ -535,6 +544,7 @@ namespace LlamaApp.Views
                 // locally when it isn't (enrolled scan map / cache layouts).
                 FilePath = sm.Path ?? LlamaManager.Shared.FindModelFilePath(sm.Id),
             };
+            item.ApplyInputModalities(sm.InputModalities);
             SeedServerState(item, sm);
             return item;
         }
@@ -1052,14 +1062,14 @@ namespace LlamaApp.Views
             using var cts = new CancellationTokenSource();
             item.DownloadCancellation = cts;
 
-            // Progress toast: replaces itself in place under this tag, so a
-            // long download streams its percent without flooding Action
-            // Center. Shown only while the flyout is hidden (when it's visible
-            // the row's ring tells the story) — the throttled progress
-            // callback below toggles it either way as the flyout comes and
-            // goes. Closed on every terminal path so no ghost toast
-            // outlives the download.
+            // Progress toast: the first report shows a data-bound toast and
+            // later reports update it silently. Shown only while the flyout is
+            // hidden (when it's visible the row's ring tells the story) — the
+            // throttled progress callback below toggles it either way as the
+            // flyout comes and goes. The terminal close seals it so a queued
+            // callback cannot recreate a ghost toast.
             var toastTag = "download:" + ((IModel)item).ServerModelId;
+            Notifications.BeginProgress(toastTag);
             var toastShown = false;
             var cancelToastAction = new ToastAction("Cancel",
                 ("action", "cancelDownload"), ("id", ((IModel)item).ServerModelId));
@@ -1168,9 +1178,14 @@ namespace LlamaApp.Views
                 var draftHeads = DraftHeadDetection.DetectAsync(modelId);
 
                 var ok = await mgr.DownloadModelAsync(item, progress, cts.Token);
+                // A cancel can race a dropped SSE stream, which returns false
+                // instead of throwing. Cancellation must not become a failure
+                // toast; a successful completion still wins a late cancel.
+                if (!ok && cts.IsCancellationRequested)
+                    throw new OperationCanceledException(cts.Token);
+
                 void Complete()
                 {
-                    if (toastShown) { toastShown = false; Notifications.Close(toastTag); }
                     item.IsDownloading = false;
                     // A pause click that raced the completion is discarded —
                     // the download is over, there is nothing left to resume.
@@ -1215,11 +1230,13 @@ namespace LlamaApp.Views
                 else
                     queue.TryEnqueue(Complete);
             }
-            catch (OperationCanceledException)
+            catch (Exception ex) when (ex is OperationCanceledException || cts.IsCancellationRequested)
             {
                 // User canceled from the row's cancel button, or paused by
-                // clicking the ring — the server has already been asked to
-                // abort (see DownloadModelAsync). A cancel of a first-time
+                // clicking the ring. The filter also covers a transport
+                // exception racing cancellation; neither case is a failure.
+                // The server has already been asked to abort (see
+                // DownloadModelAsync). A cancel of a first-time
                 // download removes the row from the installed list (no file
                 // ever landed — leaving it would show a "playable" model
                 // whose load can only fail); a pause (DownloadPaused set by
@@ -1229,7 +1246,6 @@ namespace LlamaApp.Views
                 // Resume can continue the same download after this unwind.
                 void Abort()
                 {
-                    if (toastShown) { toastShown = false; Notifications.Close(toastTag); }
                     if (item is { PendingFirstDownload: true, DownloadPaused: false })
                         RemovePendingDownloadRow(item);
                     else
@@ -1253,7 +1269,6 @@ namespace LlamaApp.Views
                 var failureExceptionType = serverMessage is not null ? serverExceptionType : ex.GetType().Name;
                 void Fail()
                 {
-                    if (toastShown) { toastShown = false; Notifications.Close(toastTag); }
                     item.IsDownloading = false;
                     item.DownloadPaused = false;
                     var failure = DownloadFailurePresentation.Classify(
@@ -1273,6 +1288,9 @@ namespace LlamaApp.Views
             }
             finally
             {
+                // Seal before removal, even when no toast was shown: a queued
+                // progress callback must not recreate one after termination.
+                Notifications.Close(toastTag, terminal: true);
                 // Clear before the `using` disposes so a late cancel click can
                 // never touch a disposed source.
                 item.DownloadCancellation = null;
@@ -1905,6 +1923,32 @@ namespace LlamaApp.Views
             catch (Exception ex) { Log.Warn(ex, "open uri failed: " + uri); }
         }
 
+        /// <summary>
+        /// Prepares the model's section in <c>models.user.ini</c> (the exact
+        /// server model id heads the section; the file is created from its
+        /// template when missing) and opens the file in the user's default
+        /// editor via StorageFile + Launcher. Failures (unsafe id, file I/O,
+        /// no handler) propagate to the details view's error line.
+        /// </summary>
+        async Task IModelItemDetailsHost.EditModelPresetAsync(string serverModelId)
+        {
+            var path = UserModelOverrides.Shared.EnsureSection(serverModelId);
+            var file = await Windows.Storage.StorageFile.GetFileFromPathAsync(path);
+            bool ok = await Windows.System.Launcher.LaunchFileAsync(file);
+            if (!ok) throw new InvalidOperationException("no editor handler for " + path);
+        }
+
+        /// <summary>
+        /// The ctx-size the user pinned for <paramref name="serverModelId"/>
+        /// in <c>models.user.ini</c>, from the manager's PUBLISHED override
+        /// state (null when there is none, or the overrides are suspended).
+        /// The published cache advances only when a configuration is accepted
+        /// (app-managed startup or an accepted reload) or suspended — a failed
+        /// or deferred write never shows up here.
+        /// </summary>
+        string? IModelItemDetailsHost.GetContextSizeOverride(string serverModelId)
+            => UserModelOverrides.Shared.OverriddenCtxSize(serverModelId);
+
         void IModelItemDetailsHost.CloseDetails() => HideDetails();
 
         // ----- IModelFamilyDetailsHost: the family details view drives the shell's workflows -----
@@ -1945,12 +1989,12 @@ namespace LlamaApp.Views
                 Size = build.Size,
                 SizeBytes = build.SizeBytes,
                 License = family.License,
-                Vision = size.Vision,
                 Quant = build.Quant,
                 Downloadable = true,
                 Brand = family.Brand,
                 Logo = ModelItem.ResolveLogoOrGeneric(family.Brand),
             };
+            item.ApplyInputModalities(size.InputModalities);
             _ = StartVariantDownloadAsync(item);
 
             // Await the preflights (disk + memory): IsDownloading only flips
@@ -2305,22 +2349,82 @@ namespace LlamaApp.Views
         /// <summary>
         /// Re-renders the footer's server-status dot and relaunch button from
         /// <see cref="LlamaManager.ServerStatus"/> (mapping rules live in
-        /// <see cref="ServerStatusPresentation"/> so they stay unit-testable).
-        /// Called on every <see cref="LlamaManager.StateChanged"/> and once at
-        /// startup.
+        /// <see cref="ServerStatusPresentation"/> so they stay unit-testable),
+        /// and drives the runtime-update pulse. Called on every
+        /// <see cref="LlamaManager.StateChanged"/> and once at startup.
         /// </summary>
         private void UpdateServerStatusUI()
         {
             var d = ServerStatusPresentation.Describe(
                 LlamaManager.Shared.ServerStatus, LlamaManager.Shared.State,
                 LlamaManager.Shared.FailureMessage,
-                LlamaManager.Shared.BinaryPath is not null);
+                LlamaManager.Shared.BinaryPath is not null,
+                UserModelOverrides.Shared.SuspendedOption);
+
+            // The runtime-update pulse (the named ServerUpdatePulse storyboard
+            // on ServerStatusDot) is edge-triggered: StateChanged re-renders
+            // this many times during an update, and a Begin() per refresh would
+            // snap the storyboard back to its first frame every time. It stops
+            // the same edge-triggered way — on the first refresh after the
+            // update ends, which fires even while the flyout is hidden — so the
+            // animation never outlives the update it marks. With Windows
+            // animations disabled (reduced motion) the pulse never starts and
+            // the update state reads as the plain warm dot from d.Dot.
+            var shouldPulse = d.ShouldPulse && _uiSettings.AnimationsEnabled;
+            if (shouldPulse != _serverUpdatePulseRunning)
+            {
+                _serverUpdatePulseRunning = shouldPulse;
+                if (shouldPulse)
+                {
+                    ServerUpdatePulse.Begin();
+                }
+                else
+                {
+                    ServerUpdatePulse.Stop();
+                    // The pulse animates the dot's Opacity; stopping it
+                    // mid-cycle must leave the dot fully opaque for the states
+                    // that follow.
+                    ServerStatusDot.Opacity = 1;
+                }
+            }
+
             ServerStatusDot.Fill = new Microsoft.UI.Xaml.Media.SolidColorBrush(d.Dot);
             Microsoft.UI.Xaml.Controls.ToolTipService.SetToolTip(ServerStatusDot, d.ToolTip);
             ServerRestartButton.Visibility = d.CanRelaunch
                 ? Microsoft.UI.Xaml.Visibility.Visible
                 : Microsoft.UI.Xaml.Visibility.Collapsed;
+
+            UpdatePresetWarningRow();
         }
+
+        /// <summary>
+        /// Re-renders the persistent warning row above the model list from
+        /// <see cref="UserModelOverrides.SuspendedOption"/>: shown only while
+        /// the per-model preset overrides are suspended, naming the refused
+        /// option and the file that carries it. Its "Open settings" button
+        /// deep-links to the Settings → Llama page (where the file is
+        /// documented and linked). Called with the status re-render (manager
+        /// StateChanged, startup) and when Settings closes.
+        /// </summary>
+        private void UpdatePresetWarningRow()
+        {
+            var option = UserModelOverrides.Shared.SuspendedOption;
+            if (option is null)
+            {
+                PresetWarningRow.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
+                return;
+            }
+            PresetWarningText.Text =
+                $"Model overrides are ignored: \"{option.Trim()}\" is not a known option in {UserModelOverrides.FileName}.";
+            PresetWarningRow.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
+        }
+
+        /// <summary>
+        /// The preset-override warning's "Open settings" action: the Settings
+        /// → Llama page, where the user file is documented and linked.
+        /// </summary>
+        private void PresetWarningSettings_Click(object sender, Microsoft.UI.Xaml.RoutedEventArgs e)
+            => OpenSettings(showAdvanced: true);
 
         /// <summary>
         /// Refreshes the footer's device indicator from the accelerator
@@ -2484,6 +2588,14 @@ namespace LlamaApp.Views
             {
                 LoadVersionInfo();
                 UpdateServerStatusUI();
+                // The status re-render above also refreshes the preset warning
+                // row; the open details view re-reads its cached ctx-size
+                // override. StateChanged carries PUBLISHED override state
+                // only (an accepted reload / app-managed startup commit, or a
+                // suspension) — never an unconfirmed preset-file write — so
+                // the details view can't adopt a configuration the server
+                // hasn't taken.
+                if (_detailsViewModel is { } vm) _ = vm.RefreshOverridesAsync();
                 // The GPU probe can spawn llama.exe --list-devices — deferred
                 // until the first flyout show like the ctor's initial call.
                 if (_startupWorkDone)
@@ -2503,8 +2615,13 @@ namespace LlamaApp.Views
                 // — toast the reason (LlamaManager.FailureMessage) once per
                 // transition into Failed so it isn't missed while hidden.
                 var serverStatus = LlamaManager.Shared.ServerStatus;
+                // A restart we already scheduled will bring the server back;
+                // toasting "stopped" for that blip is the outage the setting
+                // exists to hide. Giving up (budget spent) leaves the flag
+                // clear, so that Failed transition still toasts.
                 if (serverStatus == LlamaManager.ServerState.Failed &&
-                    _lastServerStatus != LlamaManager.ServerState.Failed)
+                    _lastServerStatus != LlamaManager.ServerState.Failed &&
+                    !LlamaManager.Shared.AutoRestartPending)
                 {
                     NotifyWhenHidden("Llama server stopped",
                         LlamaManager.Shared.FailureMessage
@@ -2624,6 +2741,7 @@ namespace LlamaApp.Views
 
                 if (item is not null)
                 {
+                    item.ApplyInputModalities(sm.InputModalities);
                     // Rows built before the file existed (an app-driven
                     // download) learn their on-disk path here — it drives the
                     // row's "reveal in Explorer" button. Resolution retries on
@@ -3035,22 +3153,29 @@ namespace LlamaApp.Views
         /// context menu). Hides the flyout first so the settings dialog isn't
         /// drawn behind it (the flyout would otherwise immediately deactivate
         /// and hide on its own, but doing it explicitly avoids a flash).
+        /// <paramref name="showAdvanced"/> deep-links to the Settings → Llama
+        /// page (the preset-override warning's "Open settings" action).
         /// </summary>
-        public void OpenSettings()
+        public void OpenSettings(bool showAdvanced = false)
         {
             HideFlyout();
 
             var w = new SettingsWindow();
+            if (showAdvanced) w.ShowLlamaPage();
             // The token may have changed — re-resolve the header avatar. Skip
             // when the flyout was never shown (Settings is reachable from the
             // tray menu): the header isn't visible, and the first show's
             // EnsureStartupWork resolves the avatar with the latest token.
             // The API-key requirement may have changed too — refresh the
-            // footer glyph (local-only, so no startup gate).
+            // footer glyph (local-only, so no startup gate). So may the
+            // models.user.ini overrides: re-read the warning row and the open
+            // details view.
             w.Closed += (_, _) =>
             {
                 if (_startupWorkDone) _ = LoadAvatarAsync();
                 UpdateApiKeyIndicator();
+                UpdatePresetWarningRow();
+                if (_detailsViewModel is { } vm) _ = vm.RefreshOverridesAsync();
             };
             w.Activate();
         }

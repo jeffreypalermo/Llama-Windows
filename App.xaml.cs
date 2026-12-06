@@ -9,7 +9,6 @@ namespace LlamaApp
         private TrayIconManager? _trayIcon;
         private OverlayWindow? _overlay;
         private GlobalHotkey? _hotkey;
-        private Llama.RuntimeUpdateScheduler? _runtimeUpdates;
 
         /// <summary>
         /// In-flight <c>llama://install</c> downloads by server model id
@@ -194,7 +193,14 @@ namespace LlamaApp
             var serverConfig = ResolveServerConfiguration();
             Common.Log.Info(
                 $"listen address: {serverConfig.Listen.Address}{(serverConfig.ApiKey is null ? "" : " (API key required)")}");
+            // Seed the user-owned models-preset override file (models.user.ini)
+            // before the manager's first preset write can run: a commented
+            // template sitting where users look is how the feature gets found.
+            Llama.UserModelOverrides.Shared.SeedTemplateIfNeeded();
             Llama.LlamaManager.Initialize(serverConfig.Port, serverConfig.Listen.Address, serverConfig.ApiKey);
+            Llama.LlamaManager.Shared.AutoRestartOnUnexpectedExit = Settings.Current.AutoRestartServer;
+            Common.Log.Info(
+                $"auto-restart on unexpected exit: {(Settings.Current.AutoRestartServer ? "on" : "off")}");
 
             // The app is tray-only: the main window is created but never shown
             // on launch. It is revealed on demand as a flyout anchored to the
@@ -260,22 +266,20 @@ namespace LlamaApp
             Common.Log.Info($"cache directory: {Settings.Current.CacheDirectory}");
             // Presence only — never log the token itself.
             Common.Log.Info($"HF token: {(string.IsNullOrWhiteSpace(Settings.Current.HuggingFaceToken) ? "not set" : "configured")}");
-            // Weekly runtime self-update: when the last check (persisted under
-            // %LOCALAPPDATA%\Llama) is a week old or older, check llama.cpp's
-            // latest release and install it via install.ps1 BEFORE the server
-            // launches — the one point where llama.exe is not in use. The
-            // scheduler then runs the ensure and keeps an hourly watch; it
-            // defers installs while the server is up. Fire-and-forget like
-            // the ensure it wraps.
-            _runtimeUpdates = new Llama.RuntimeUpdateScheduler(Llama.LlamaManager.Shared);
-            // The weekly pass is silent — but a successful install deserves a
-            // toast (it explains why the server takes a moment longer the
-            // next time it starts, and why the version footer changed).
-            _runtimeUpdates.RuntimeUpdated += build => _dispatcher.TryEnqueue(() =>
-                Notifications.Show("llama.cpp updated",
-                    $"The llama.cpp runtime was updated to b{build}. The new version is used the next time the server starts."));
-            _ = _runtimeUpdates.StartAsync(
-                () => Llama.LlamaManager.Shared.EnsureLlamaOrDownloadAsync());
+            // Bring the server up in the background (see the ensure
+            // description above). Fire-and-forget: a failure must never take
+            // the app down, so it is logged and swallowed.
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Llama.LlamaManager.Shared.EnsureLlamaOrDownloadAsync();
+                }
+                catch (Exception ex)
+                {
+                    Common.Log.Warn(ex, "startup server ensure failed");
+                }
+            });
 
             // Spotlight-style prompt overlay, summoned by a global Alt+Space
             // hotkey. Created lazily on first press and reused thereafter; the
@@ -427,6 +431,10 @@ namespace LlamaApp
             try
             {
                 var manager = Llama.LlamaManager.Shared;
+                // Independent of the launch flags: turning it on or off must
+                // not restart a healthy server, and must still apply when
+                // nothing else in the snapshot changed.
+                manager.AutoRestartOnUnexpectedExit = Settings.Current.AutoRestartServer;
                 if (!manager.ApplyLaunchSettings(BuildLaunchSettings(ResolveServerConfiguration())))
                     return;
 
@@ -508,12 +516,6 @@ namespace LlamaApp
         [System.Runtime.InteropServices.DllImport("user32.dll", ExactSpelling = true)]
         [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
         private static extern bool AllowSetForegroundWindow(int dwProcessId);
-
-        /// <summary>
-        /// The app-wide runtime update scheduler (created in OnLaunched) —
-        /// Settings uses it for the Check-for-updates card.
-        /// </summary>
-        internal Llama.RuntimeUpdateScheduler RuntimeUpdates => _runtimeUpdates!;
 
         /// <summary>
         /// The first .gguf among a file activation's files (an "Open With"
@@ -910,7 +912,7 @@ namespace LlamaApp
             }
 
             var toastTag = ToastTagForInstall(serverId);
-            var toastShown = false;
+            Notifications.BeginProgress(toastTag);
             try
             {
                 // Surface the download: a deep link fires with the flyout
@@ -940,7 +942,6 @@ namespace LlamaApp
 
                     var bytesPerSecond = speed.Observe(p.DownloadedBytes, now);
 
-                    toastShown = true;
                     Notifications.ShowProgress(toastTag,
                         "Downloading " + serverId,
                         InstallToastStatus(p.Fraction, bytesPerSecond),
@@ -949,6 +950,11 @@ namespace LlamaApp
 
                 Common.Log.Info($"deep link install: downloading {serverId}");
                 var ok = await Llama.LlamaManager.Shared.DownloadModelAsync(target, progress, cts.Token);
+                // A canceled stream can end without a terminal event and
+                // return false. Do not turn that race into a failure toast.
+                if (!ok && cts.IsCancellationRequested)
+                    throw new OperationCanceledException(cts.Token);
+
                 if (ok)
                 {
                     Common.Log.Info($"deep link install: {serverId} downloaded — " +
@@ -962,10 +968,12 @@ namespace LlamaApp
                 Notifications.Show("Download failed",
                     DownloadFailurePresentation.ToastBody(serverId, failure));
             }
-            catch (OperationCanceledException) when (cts.IsCancellationRequested)
+            catch (Exception) when (cts.IsCancellationRequested)
             {
                 // Cancel button on the progress toast — the server has been
-                // asked to abort and drops the partial bytes.
+                // asked to abort and drops the partial bytes. This also covers
+                // a transport exception racing cancellation; neither is a
+                // failure toast.
                 Common.Log.Info($"deep link install: {serverId} canceled");
             }
             catch (OperationCanceledException ex)
@@ -986,9 +994,11 @@ namespace LlamaApp
             }
             finally
             {
-                // Unregister + close before the `using` disposes so a late
-                // Cancel click can never reach a disposed source.
-                if (toastShown) Notifications.Close(toastTag);
+                // Seal before removal, even when no toast was shown: a queued
+                // progress callback must not recreate one after termination.
+                Notifications.Close(toastTag, terminal: true);
+                // Unregister before the `using` disposes so a late Cancel click
+                // can never reach a disposed source.
                 InstallDownloads.TryRemove(serverId, out _);
             }
         }
