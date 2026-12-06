@@ -75,6 +75,18 @@ public static class ServeArgumentPolicy
     }
 
     /// <summary>
+    /// The first token matching any flag in <paramref name="flags"/>, in the
+    /// same forms as <see cref="FindReservedFlag"/>.
+    /// </summary>
+    public static string? FindFlag(IReadOnlyList<string> tokens, IReadOnlyList<string> flags)
+    {
+        foreach (var token in tokens)
+            foreach (var flag in flags)
+                if (IsFlag(token, flag)) return flag;
+        return null;
+    }
+
+    /// <summary>
     /// Renders tokens for logging with secret-flag values replaced by
     /// <c>***</c> — both the <c>--flag value</c> and <c>--flag=value</c> forms.
     /// </summary>

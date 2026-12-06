@@ -180,6 +180,13 @@ public sealed class Settings
     public string CustomServeArguments { get; set; } = "";
 
     /// <summary>
+    /// When true, Llama starts the managed llama server again after it exits
+    /// unexpectedly. Off by default. Applied live via
+    /// <see cref="Llama.LlamaManager.AutoRestartOnUnexpectedExit"/>.
+    /// </summary>
+    public bool AutoRestartServer { get; set; }
+
+    /// <summary>
     /// Whether Llama should launch automatically when the user signs in to
     /// Windows. The authoritative state is the presence of the startup
     /// shortcut managed by <see cref="StartupHelper"/> (in the user's Startup
@@ -203,6 +210,14 @@ public sealed class Settings
     /// <c>/models/load</c> (see <see cref="Llama.LlamaManager.LoadModelAsync"/>).
     /// </summary>
     public Dictionary<string, int> ModelContextLengths { get; set; } = new();
+
+    /// <summary>
+    /// Legacy per-model llama-server argv text (fork builds before
+    /// <c>models.user.ini</c>). New edits belong in the user override file;
+    /// remaining entries are migrated on load via
+    /// <see cref="MigrateLegacyModelServeArguments"/>.
+    /// </summary>
+    public Dictionary<string, string> ModelServeArguments { get; set; } = new();
 
     /// <summary>
     /// Per-model speculative-decoding draft heads, keyed by the server model
@@ -233,6 +248,27 @@ public sealed class Settings
     /// </summary>
     public List<string> ModelFolders { get; set; } = [];
 
+    /// <summary>
+    /// Moves legacy <see cref="ModelServeArguments"/> into
+    /// <c>models.user.ini</c> and persists the cleared dictionary.
+    /// </summary>
+    public void MigrateLegacyModelServeArguments()
+    {
+        if (ModelServeArguments.Count == 0) return;
+        try
+        {
+            var before = ModelServeArguments.Count;
+            Llama.ModelServeArgumentsMigration.Migrate(
+                ModelServeArguments, Llama.UserModelOverrides.Shared);
+            if (ModelServeArguments.Count != before)
+                Save();
+        }
+        catch (Exception ex)
+        {
+            Common.Log.Warn(ex, "legacy ModelServeArguments migration failed");
+        }
+    }
+
     private static Settings Load()
     {
         try
@@ -247,6 +283,7 @@ public sealed class Settings
                 if (s != null)
                 {
                     RestoreSecrets(s, doc.RootElement);
+                    s.MigrateLegacyModelServeArguments();
                     return s;
                 }
             }
@@ -350,6 +387,7 @@ public sealed class Settings
             // caught "collection was modified".
             string json;
             lock (ModelContextLengths)
+            lock (ModelServeArguments)
             lock (ModelSpeculativeTypes)
             lock (ModelFolders)
                 json = JsonSerializer.Serialize(this, SettingsJsonContext.Default.Settings);
