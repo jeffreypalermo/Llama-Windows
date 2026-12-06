@@ -19,18 +19,18 @@ public sealed class Settings
     // <see cref="File.Exists"/> would return false, and every saved setting
     // (HuggingFace token, cache directory, startup hint) would be silently
     // discarded on every launch. Keep this above any member that calls Load.
-    private static readonly string SettingsPath = Path.Combine(
-        Common.AppData.Root, "settings.json");
+    private static string SettingsPath => Path.Combine(Common.AppData.Root, "settings.json");
+
+    private static Settings? _current;
 
     /// <summary>Singleton instance; loaded lazily on first access and cached.</summary>
-    public static Settings Current { get; } = Load();
+    public static Settings Current => _current ??= Load();
 
-    static Settings()
-    {
-        // Make sure the directory exists so Save() never throws on a missing dir.
-        try { Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath)!); }
-        catch { /* best-effort */ }
-    }
+    /// <summary>When set, legacy serve-arg migration writes here instead of the live file.</summary>
+    internal static Llama.UserModelOverrides? MigrationOverridesTargetForTests { get; set; }
+
+    /// <summary>Clears the cached singleton so the next <see cref="Current"/> read reloads.</summary>
+    internal static void ResetCurrentForTests() => _current = null;
 
     /// <summary>
     /// Hugging Face access token (hf_…). Optional — only needed for downloading
@@ -258,8 +258,8 @@ public sealed class Settings
         try
         {
             var before = ModelServeArguments.Count;
-            Llama.ModelServeArgumentsMigration.Migrate(
-                ModelServeArguments, Llama.UserModelOverrides.Shared);
+            var target = MigrationOverridesTargetForTests ?? Llama.UserModelOverrides.Shared;
+            Llama.ModelServeArgumentsMigration.Migrate(ModelServeArguments, target);
             if (ModelServeArguments.Count != before)
                 Save();
         }
@@ -391,6 +391,8 @@ public sealed class Settings
             lock (ModelSpeculativeTypes)
             lock (ModelFolders)
                 json = JsonSerializer.Serialize(this, SettingsJsonContext.Default.Settings);
+            try { Directory.CreateDirectory(Common.AppData.Root); }
+            catch { /* best-effort */ }
             File.WriteAllText(SettingsPath, json);
             return true;
         }
