@@ -3020,16 +3020,22 @@ public sealed class LlamaManager
             }
         }
 
-        if (derived == ServerState.Failed && PollFailureRetiresIdentity(processAlive) &&
-            !RetireServerIdentity(identityRevision))
-            return;
+        var confirmedProcessLoss = derived == ServerState.Failed && PollFailureRetiresIdentity(processAlive);
+        var handledUnexpectedExit = false;
+        if (confirmedProcessLoss)
+        {
+            // Ownership must be decided before RetireServerIdentity — retirement
+            // clears the managed PID file and handle (see OwnsManagedServer).
+            if (observed == ServerState.Running)
+                handledUnexpectedExit = HandleUnexpectedExit(requireOwnership: true);
+
+            if (!RetireServerIdentity(identityRevision))
+                return;
+        }
 
         if (derived == observed) return;
 
-        if (derived == ServerState.Failed
-            && observed == ServerState.Running
-            && PollFailureRetiresIdentity(processAlive)
-            && HandleUnexpectedExit(requireOwnership: true))
+        if (handledUnexpectedExit)
             return;
 
         if (derived == ServerState.Failed)
