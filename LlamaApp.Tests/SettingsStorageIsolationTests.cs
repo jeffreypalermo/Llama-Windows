@@ -1,3 +1,4 @@
+using System.Text.Json;
 using LlamaApp.Common;
 using LlamaApp.Llama;
 using Xunit;
@@ -79,10 +80,16 @@ public sealed class SettingsStorageIsolationTests(SettingsTestIsolation isolatio
     [Fact]
     public void NewSettings_DoesNotTouchCurrentSingletonOrRealAppData()
     {
-        _ = new Settings { ServerPort = 12_345 };
+        Settings.ResetCurrentForTests();
+        var singletonBefore = GetSettingsCurrentField();
 
-        Assert.Null(GetSettingsCurrentField());
+        var instance = new Settings { ServerPort = 12_345 };
+
+        Assert.Same(singletonBefore, GetSettingsCurrentField());
+        Assert.Equal(12_345, instance.ServerPort);
+        Assert.False(File.Exists(Path.Combine(_isolation.AppDataDir, "settings.json")));
         _isolation.AssertRealAppDataUntouched();
+        _isolation.AssertRealLlamaUntouched();
     }
 
     [Fact]
@@ -115,9 +122,11 @@ public sealed class SettingsStorageIsolationTests(SettingsTestIsolation isolatio
     {
         var modelId = "org/repo-Q4_K_M";
         var settingsPath = Path.Combine(_isolation.AppDataDir, "settings.json");
-        File.WriteAllText(
-            settingsPath,
-            $$"""{"ModelServeArguments":{"{{modelId}}":"--ctx-size 8192"}}""");
+        var legacyJson = JsonSerializer.Serialize(new
+        {
+            ModelServeArguments = new Dictionary<string, string> { [modelId] = "--ctx-size 8192" },
+        });
+        File.WriteAllText(settingsPath, legacyJson);
         Settings.ResetCurrentForTests();
 
         _ = Settings.Current;
