@@ -43,6 +43,19 @@ temp = 0.7
 top-p = 0.8
 ```
 
+Large Qwen4 MoE models (for example on a Blackwell GPU) often need extra llama-server flags. Put them in the same file — keys win over the generated preset:
+
+```ini
+[org/Qwen4-MoE-GGUF:Q4_K_M]
+ctx-size = 262144
+parallel = 6
+kv-unified = true
+n-cpu-moe = 26
+override-tensor = per_layer_token_embd.weight=CPU
+```
+
+Use the exact server model id from the model details view (`repo:quant`). This requires a recent llama.cpp build (b13004 or newer — the runtime pin this release installs) that understands the `qwen4` pre-tokenizer; older builds fail at load with `unknown pre-tokenizer type: 'qwen4'`.
+
 The generated `model-context-presets.ini` is rewritten by Llama, so keep custom changes in `models.user.ini`. If llama.cpp rejects an unknown option, Llama retries without the overrides and shows a warning until the file changes.
 
 ## Privacy
